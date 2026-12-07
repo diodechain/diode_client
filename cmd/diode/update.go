@@ -7,6 +7,8 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/diodechain/diode_client/command"
@@ -30,6 +32,42 @@ var (
 		Type:        command.EmptyConnectionCommand,
 	}
 )
+
+var runAutoUpdate = doUpdate
+
+// isAutoUpdatableVersion reports whether v is a concrete release version
+// (e.g. "v1.18.10" or "1.18.10"). Debug, dev, dirty, or empty versions are
+// undecidable when comparing against GitHub releases and must skip auto-update.
+func isAutoUpdatableVersion(v string) bool {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	if v == "" {
+		return false
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	hasNonZero := false
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+		n, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return false
+		}
+		if n > 0 {
+			hasNonZero = true
+		}
+	}
+	return hasNonZero
+}
 
 func writeLastUpdateAt() {
 	lastUpdateAt := time.Now()
