@@ -249,7 +249,7 @@ func (dio *Diode) Init() error {
 	// Make this instance available as the global pref store
 	db.DB = clidb
 
-	if version != "development" && cfg.EnableUpdate {
+	if cfg.EnableUpdate && isAutoUpdatableVersion(version) {
 		var lastUpdateAtByt []byte
 		var lastUpdateAt time.Time
 		var shouldUpdateDiode bool
@@ -263,7 +263,7 @@ func (dio *Diode) Init() error {
 			shouldUpdateDiode = diff.Hours() >= 24
 		}
 		if shouldUpdateDiode {
-			doUpdate()
+			runAutoUpdate()
 		}
 	}
 
