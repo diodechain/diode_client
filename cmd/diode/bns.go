@@ -299,17 +299,24 @@ func handleTransfer() (done bool, err error) {
 	// check bns
 	var owner rpc.Address
 	owner, err = client.ResolveDiodeBNSOwner(bnsName)
-	if err == nil {
-		if owner == newOwner {
-			err = fmt.Errorf("domain is already owned by %v", owner.HexString())
-			cfg.PrintError("BNS name already transferred", err)
-			return
-		}
-		if owner != cfg.ClientAddr {
-			err = fmt.Errorf("bns domain is owned by %v", owner.HexString())
-			cfg.PrintError("BNS name can't be transfered", err)
-			return
-		}
+	if err != nil {
+		cfg.PrintError("BNS name can't be transferred", err)
+		return
+	}
+	if owner == [20]byte{} {
+		err = fmt.Errorf("BNS name is not registered")
+		cfg.PrintError("BNS name can't be transferred", err)
+		return
+	}
+	if owner == newOwner {
+		err = fmt.Errorf("domain is already owned by %v", owner.HexString())
+		cfg.PrintError("BNS name already transferred", err)
+		return
+	}
+	if owner != cfg.ClientAddr {
+		err = fmt.Errorf("bns domain is owned by %v", owner.HexString())
+		cfg.PrintError("BNS name can't be transfered", err)
+		return
 	}
 
 	// send register transaction
