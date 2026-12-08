@@ -215,13 +215,13 @@ func handleRegister() (done bool, err error) {
 		bnsAddr = append(bnsAddr, cfg.ClientAddr)
 	}
 	// check bns
-	ownerAddr, err := client.ResolveBNSOwner(bnsName)
+	ownerAddr, err := client.ResolveDiodeBNSOwner(bnsName)
 	if err == nil && ownerAddr != config.NullAddr && ownerAddr != cfg.ClientAddr {
 		cfg.PrintError(fmt.Sprintf("BNS name is already registered by a different owner %s", ownerAddr.HexString()), fmt.Errorf("conflict"))
 		return
 	}
 
-	obnsAddr, err = client.ResolveBNS(bnsName)
+	obnsAddr, err = client.ResolveDiodeBNS(bnsName)
 	if err == nil && len(obnsAddr) == len(bnsAddr) {
 		if util.Equal(obnsAddr, bnsAddr) && !cfg.BNSForce {
 			cfg.PrintError("BNS name is already mapped to this address", fmt.Errorf("ignored"))
@@ -258,7 +258,7 @@ func handleRegister() (done bool, err error) {
 
 	}
 	wait(client, func() bool {
-		current, err := client.ResolveBNS(bnsName)
+		current, err := client.ResolveDiodeBNS(bnsName)
 		return err == nil && util.Equal(current, bnsAddr)
 	})
 	return
@@ -298,18 +298,25 @@ func handleTransfer() (done bool, err error) {
 
 	// check bns
 	var owner rpc.Address
-	owner, err = client.ResolveBNSOwner(bnsName)
-	if err == nil {
-		if owner == newOwner {
-			err = fmt.Errorf("domain is already owned by %v", owner.HexString())
-			cfg.PrintError("BNS name already transferred", err)
-			return
-		}
-		if owner != cfg.ClientAddr {
-			err = fmt.Errorf("bns domain is owned by %v", owner.HexString())
-			cfg.PrintError("BNS name can't be transfered", err)
-			return
-		}
+	owner, err = client.ResolveDiodeBNSOwner(bnsName)
+	if err != nil {
+		cfg.PrintError("BNS name can't be transferred", err)
+		return
+	}
+	if owner == [20]byte{} {
+		err = fmt.Errorf("BNS name is not registered")
+		cfg.PrintError("BNS name can't be transferred", err)
+		return
+	}
+	if owner == newOwner {
+		err = fmt.Errorf("domain is already owned by %v", owner.HexString())
+		cfg.PrintError("BNS name already transferred", err)
+		return
+	}
+	if owner != cfg.ClientAddr {
+		err = fmt.Errorf("bns domain is owned by %v", owner.HexString())
+		cfg.PrintError("BNS name can't be transfered", err)
+		return
 	}
 
 	// send register transaction
@@ -322,7 +329,7 @@ func handleTransfer() (done bool, err error) {
 	}
 	cfg.PrintLabel("Transferring bns: ", fmt.Sprintf("%s=%s", bnsName, newOwner.HexString()))
 	wait(client, func() bool {
-		current, err := client.ResolveBNSOwner(bnsName)
+		current, err := client.ResolveDiodeBNSOwner(bnsName)
 		return err == nil && current == newOwner
 	})
 	return
@@ -353,7 +360,7 @@ func handleUnregister() (done bool, err error) {
 
 	// check bns
 	var owner rpc.Address
-	owner, _ = client.ResolveBNSOwner(bnsName)
+	owner, _ = client.ResolveDiodeBNSOwner(bnsName)
 	if owner == [20]byte{} {
 		err = fmt.Errorf("BNS name is already free")
 		return
@@ -373,7 +380,7 @@ func handleUnregister() (done bool, err error) {
 	}
 	cfg.PrintLabel("Unregistering bns: ", bnsName)
 	wait(client, func() bool {
-		owner, _ := client.ResolveBNSOwner(bnsName)
+		owner, _ := client.ResolveDiodeBNSOwner(bnsName)
 		return owner == [20]byte{}
 	})
 	return

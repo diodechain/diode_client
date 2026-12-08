@@ -85,6 +85,8 @@ type Client struct {
 	timer   *Timer
 
 	portOpen2Handler atomic.Value
+
+	callContextHook func(method string, args ...interface{}) (interface{}, error)
 }
 
 func getRequestID() uint64 {
@@ -336,6 +338,9 @@ func (client *Client) insertCall(call *Call) (err error) {
 
 // CallContext returns the response after calling the rpc
 func (client *Client) CallContext(method string, args ...interface{}) (res interface{}, err error) {
+	if client.callContextHook != nil {
+		return client.callContextHook(method, args...)
+	}
 	var resCall *Call
 	var ts time.Time
 	var tsDiff time.Duration
@@ -1069,6 +1074,22 @@ func (client *Client) GetAccountValue(blockNumber uint64, account [20]byte, rawK
 	return nil, nil
 }
 
+func storageWordToAddress(raw []byte) (Address, error) {
+	var addr Address
+	if len(raw) > 32 {
+		return addr, fmt.Errorf("storage word too long: %d bytes", len(raw))
+	}
+	if len(raw) == 0 {
+		return addr, nil
+	}
+	if len(raw) <= len(addr) {
+		copy(addr[len(addr)-len(raw):], raw)
+		return addr, nil
+	}
+	copy(addr[:], raw[len(raw)-len(addr):])
+	return addr, nil
+}
+
 func (client *Client) GetBaseAccountValueRaw(account [20]byte, rawKey []byte) ([]byte, error) {
 	// pad key to 32 bytes
 	key := util.PaddingBytesPrefix(rawKey, 0, 32)
@@ -1079,7 +1100,7 @@ func (client *Client) GetBaseAccountValueRaw(account [20]byte, rawKey []byte) ([
 	if accountValue, ok := rawAccountValue.([]byte); ok {
 		return accountValue, nil
 	}
-	return nil, nil
+	return nil, fmt.Errorf("base account value has unexpected type %T", rawAccountValue)
 }
 
 func (client *Client) getBaseAccountValuesRaw(account [20]byte, rawKeys [][]byte) ([][]byte, []error) {
@@ -1113,9 +1134,12 @@ func (client *Client) GetBaseAccountValueInt(addr [20]byte, key []byte) *big.Int
 
 func (client *Client) GetBaseAccountValueAddress(addr [20]byte, key []byte) Address {
 	raw, err := client.GetBaseAccountValueRaw(addr, key)
-	var address util.Address
-	if err == nil {
-		copy(address[:], raw[12:])
+	if err != nil {
+		return Address{}
+	}
+	address, err := storageWordToAddress(raw)
+	if err != nil {
+		return Address{}
 	}
 	return address
 }
@@ -1382,12 +1406,11 @@ func (client *Client) ResolveBaseBNS(name string) (addr []Address, err error) {
 	arrayKey := contract.BNSDestinationArrayLocation(name)
 	size := client.GetBaseAccountValueInt(contract.BaseBNSAddr, arrayKey)
 
-	intSize := size.Int64()
-
-	// Todo remove once memory issue is found
-	if intSize > 128 {
-		client.Log().Error("Read invalid BNS entry count: %d", intSize)
-		intSize = 0
+	var intSize int64
+	if !size.IsInt64() || size.Int64() < 0 || size.Int64() > 128 {
+		client.Log().Error("Read invalid BNS entry count: %s", size.String())
+	} else {
+		intSize = size.Int64()
 	}
 
 	// Fallback for old style DNS entries
@@ -1398,12 +1421,14 @@ func (client *Client) ResolveBaseBNS(name string) (addr []Address, err error) {
 			return addr, err
 		}
 
-		addr = make([]util.Address, 1)
-		copy(addr[0][:], raw[12:])
-		if addr[0] == [20]byte{} {
-			return addr, errEmptyBNSresult
+		decoded, err := storageWordToAddress(raw)
+		if err != nil {
+			return addr, err
 		}
-		return addr, nil
+		if decoded == [20]byte{} {
+			return []util.Address{decoded}, errEmptyBNSresult
+		}
+		return []util.Address{decoded}, nil
 	}
 
 	for i := int64(0); i < intSize; i++ {
@@ -1414,8 +1439,11 @@ func (client *Client) ResolveBaseBNS(name string) (addr []Address, err error) {
 			continue
 		}
 
-		var address util.Address
-		copy(address[:], raw[12:])
+		address, err := storageWordToAddress(raw)
+		if err != nil {
+			client.Log().Error("Read invalid BNS record offset: %d %v", i, err)
+			continue
+		}
 		addr = append(addr, address)
 	}
 	if len(addr) == 0 {
@@ -1426,13 +1454,54 @@ func (client *Client) ResolveBaseBNS(name string) (addr []Address, err error) {
 
 // ResolveBNSOwner resolves the owner of the BNS entry
 func (client *Client) ResolveBNSOwner(name string) (addr Address, err error) {
+	if baseName, ok := externalBNSName(name); ok {
+		return client.ResolveBaseBNSOwner(baseName)
+	}
+
+	if strings.HasSuffix(name, ".diode") {
+		name = strings.TrimSuffix(name, ".diode")
+		return client.ResolveDiodeBNSOwner(name)
+	}
+
+	if addr, err = client.ResolveDiodeBNSOwner(name); err != nil {
+		return client.ResolveBaseBNSOwner(name)
+	}
+
+	return addr, nil
+}
+
+// ResolveDiodeBNSOwner resolves the owner of a Diode L1 BNS entry.
+func (client *Client) ResolveDiodeBNSOwner(name string) (addr Address, err error) {
+	name = strings.ToLower(name)
 	key := contract.BNSOwnerLocation(name)
 	raw, err := client.GetAccountValueRaw(0, contract.BNSAddr, key)
 	if err != nil {
 		return [20]byte{}, err
 	}
 
-	copy(addr[:], raw[12:])
+	addr, err = storageWordToAddress(raw)
+	if err != nil {
+		return [20]byte{}, err
+	}
+	if addr == [20]byte{} {
+		return [20]byte{}, errEmptyBNSresult
+	}
+	return addr, nil
+}
+
+// ResolveBaseBNSOwner resolves the owner of a Base BNS entry.
+func (client *Client) ResolveBaseBNSOwner(name string) (addr Address, err error) {
+	name = strings.ToLower(name)
+	key := contract.BNSOwnerLocation(name)
+	raw, err := client.GetBaseAccountValueRaw(contract.BaseBNSAddr, key)
+	if err != nil {
+		return [20]byte{}, err
+	}
+
+	addr, err = storageWordToAddress(raw)
+	if err != nil {
+		return [20]byte{}, err
+	}
 	if addr == [20]byte{} {
 		return [20]byte{}, errEmptyBNSresult
 	}
@@ -1540,24 +1609,28 @@ func (client *Client) ResolveBaseMembers(members Address) (addr []Address, err e
 		contract.OwnerLocation(),
 		contract.MemberIndex(),
 	})
+	if errs[0] != nil {
+		return nil, errs[0]
+	}
+	if errs[1] != nil {
+		return nil, errs[1]
+	}
 
-	var owner Address
-	if errs[0] == nil {
-		copy(owner[:], raws[0][12:])
+	owner, err := storageWordToAddress(raws[0])
+	if err != nil {
+		return nil, err
 	}
 	if owner != [20]byte{} {
 		addr = append(addr, owner)
 	}
 
+	count := new(big.Int).SetBytes(raws[1])
 	size := 0
-	if errs[1] == nil {
-		size = int(new(big.Int).SetBytes(raws[1]).Uint64())
-	}
-
 	// Safety belt, to protect against unreasonable allocation.
-	if size > 128 {
-		client.Log().Error("Read invalid member entry count: %d", size)
-		size = 0
+	if !count.IsUint64() || count.Uint64() > 128 {
+		client.Log().Error("Read invalid member entry count: %s", count.String())
+	} else {
+		size = int(count.Uint64())
 	}
 
 	keys := make([][]byte, size)
@@ -1566,9 +1639,12 @@ func (client *Client) ResolveBaseMembers(members Address) (addr []Address, err e
 	}
 	raws, errs = client.getBaseAccountValuesRaw(members, keys)
 	for i := 0; i < size; i++ {
-		var address Address
-		if errs[i] == nil {
-			copy(address[:], raws[i][12:])
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
+		address, err := storageWordToAddress(raws[i])
+		if err != nil {
+			return nil, err
 		}
 		if address != owner && address != [20]byte{} {
 			addr = append(addr, address)
@@ -1591,24 +1667,50 @@ func (client *Client) ResolveAccountType(addr Address) (string, error) {
 }
 
 func (client *Client) ResolveBaseAccountType(addr Address) (string, error) {
-	owner := client.GetBaseAccountValueAddress(addr, contract.OwnerLocation())
+	rawOwner, err := client.GetBaseAccountValueRaw(addr, contract.OwnerLocation())
+	if err != nil {
+		return "", err
+	}
+	owner, err := storageWordToAddress(rawOwner)
+	if err != nil {
+		return "", err
+	}
 	if owner == [20]byte{} {
 		return "user", nil
 	}
 
-	raw, err := client.GetBaseAccountValueRaw(addr, contract.MemberLocation(0))
+	rawMember, err := client.GetBaseAccountValueRaw(addr, contract.MemberLocation(0))
 	if err != nil {
 		//error resolving members of the given address
-		client.Log().Error("Read invalid Member record offset: %d %v (%v)", 0, err, string(raw))
+		client.Log().Error("Read invalid Member record offset: %d %v (%v)", 0, err, string(rawMember))
 		return "", err
 	}
-	var memberAddr util.Address
-	copy(memberAddr[:], raw[12:])
-	_, err = client.GetBaseAccountValueRaw(addr, contract.MemberIndex())
+	memberAddr, err := storageWordToAddress(rawMember)
 	if err != nil {
+		return "", err
+	}
+	if memberAddr == [20]byte{} {
 		return "driveMember", nil
 	}
-	return "drive", nil
+	raws, errs := client.getBaseAccountValuesRaw(memberAddr, [][]byte{
+		contract.OwnerLocation(),
+		contract.MemberIndex(),
+	})
+	if errs[0] != nil {
+		return "", errs[0]
+	}
+	if errs[1] != nil {
+		return "", errs[1]
+	}
+	memberOwner, err := storageWordToAddress(raws[0])
+	if err != nil {
+		return "", err
+	}
+	memberCount := new(big.Int).SetBytes(raws[1])
+	if memberOwner != [20]byte{} || memberCount.Sign() > 0 {
+		return "drive", nil
+	}
+	return "driveMember", nil
 }
 
 func (client *Client) ResolveDiodeAccountType(addr Address) (string, error) {
