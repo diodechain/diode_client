@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -220,5 +221,125 @@ func TestConnectedPortCloseAfterSendLocalEmptyBufferUnblocksReader(t *testing.T)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("local reader still blocked after ConnectedPort.Close")
+	}
+}
+
+func TestConnectedPortCloseDrainingStalledPeerTimesOut(t *testing.T) {
+	prev := config.AppConfig
+	defer func() { config.AppConfig = prev }()
+
+	cfg := &config.Config{Debug: true}
+	logger, err := config.NewLogger(cfg)
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+	cfg.Logger = &logger
+	config.AppConfig = cfg
+
+	pool := NewPool()
+	client := NewClient("127.0.0.1:1", nil, cfg, pool)
+
+	local, peer := net.Pipe()
+	defer peer.Close()
+
+	port := NewConnectedPort(1, "ref5", util.Address{5}, client, 80)
+	port.drainWriteTimeout = 100 * time.Millisecond
+	port.Conn = local
+
+	// Write >64 KB with no reader so bufferRunner blocks on writeConn.Write.
+	if err := port.SendLocal(bytes.Repeat([]byte("x"), 128*1024)); err != nil {
+		t.Fatalf("SendLocal: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	if err := port.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Wait past the 100ms drainWriteTimeout without reading from peer, ensuring
+	// the stalled runner timed out and closed the local socket on its own.
+	time.Sleep(180 * time.Millisecond)
+
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := peer.Read(buf)
+		readErr <- err
+	}()
+
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("expected read error after stalled drain timeout, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled draining port did not close before timeout")
+	}
+}
+
+func TestE2EConnCloseGracefulDrainsBeforeClosingRemote(t *testing.T) {
+	pipeClient, pipeServer := net.Pipe()
+	remoteLocal, remotePeer := net.Pipe()
+	defer remotePeer.Close()
+
+	e2e := &E2EServer{
+		remoteConn: remoteLocal,
+		localConn:  pipeClient,
+		doneCh:     make(chan struct{}),
+		openCond:   sync.NewCond(&sync.Mutex{}),
+	}
+	conn := NewE2EConn(e2e).(*E2EConn)
+
+	// Simulate E2E tunnel draining buffered tail into remoteConn after pipeClient closes.
+	tail := []byte("decrypted-tail")
+	go func() {
+		buf := make([]byte, 16)
+		_, _ = pipeServer.Read(buf) // waits for CloseGraceful to close pipeClient
+		time.Sleep(40 * time.Millisecond)
+		_, _ = remoteLocal.Write(tail)
+		e2e.Close()
+	}()
+
+	readDone := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(remotePeer)
+		readDone <- data
+	}()
+
+	if err := conn.CloseGraceful(time.Second); err != nil {
+		t.Fatalf("CloseGraceful: %v", err)
+	}
+
+	select {
+	case got := <-readDone:
+		if !bytes.Equal(got, tail) {
+			t.Fatalf("got %q, want %q", got, tail)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for E2EConn remote flush")
+	}
+
+	// Verify CloseGraceful forces e2eServer.Close() when doneCh never closes.
+	pipeClient2, pipeServer2 := net.Pipe()
+	defer pipeServer2.Close()
+	remoteLocal2, remotePeer2 := net.Pipe()
+	defer remotePeer2.Close()
+
+	e2e2 := &E2EServer{
+		remoteConn: remoteLocal2,
+		localConn:  pipeClient2,
+		doneCh:     make(chan struct{}),
+		openCond:   sync.NewCond(&sync.Mutex{}),
+	}
+	conn2 := NewE2EConn(e2e2).(*E2EConn)
+	start := time.Now()
+	if err := conn2.CloseGraceful(80 * time.Millisecond); err != nil {
+		t.Fatalf("CloseGraceful timeout: %v", err)
+	}
+	if !e2e2.Closed() {
+		t.Fatal("expected e2eServer to be closed after CloseGraceful timeout")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("CloseGraceful took too long: %v", time.Since(start))
 	}
 }

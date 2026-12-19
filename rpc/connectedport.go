@@ -21,7 +21,10 @@ import (
 	"github.com/dominicletz/genserver"
 )
 
-const localBufferChunk = 64 * 1024
+const (
+	localBufferChunk         = 64 * 1024
+	defaultDrainWriteTimeout = 30 * time.Second
+)
 
 type ConnectedPort struct {
 	srv *genserver.GenServer
@@ -40,12 +43,28 @@ type ConnectedPort struct {
 	localErr         error
 	host             string
 
-	closeWhenEmpty bool
-	localBuffer    bytes.Buffer
-	bufferLock     sync.Mutex
-	bufferCond     *sync.Cond
-	bufferRunning  bool
-	closedFlag     uint32
+	closeWhenEmpty    bool
+	drainWriteTimeout time.Duration
+	localBuffer       bytes.Buffer
+	bufferLock        sync.Mutex
+	bufferCond        *sync.Cond
+	bufferRunning     bool
+	closedFlag        uint32
+}
+
+func (port *ConnectedPort) drainTimeout() time.Duration {
+	if port.drainWriteTimeout > 0 {
+		return port.drainWriteTimeout
+	}
+	return defaultDrainWriteTimeout
+}
+
+func closeConnGraceful(conn net.Conn, timeout time.Duration) {
+	if e2e, ok := conn.(*E2EConn); ok {
+		_ = e2e.CloseGraceful(timeout)
+		return
+	}
+	_ = conn.Close()
 }
 
 // New returns a new connected port
@@ -75,9 +94,14 @@ func (port *ConnectedPort) bufferRunner(conn net.Conn) {
 	// Always close the captured local conn when this runner exits so SOCKS /
 	// ProxyCommand readers observe EOF even if port.Conn was already cleared.
 	defer func() {
-		if activeConn != nil {
-			_ = activeConn.Close()
+		if activeConn == nil {
+			return
 		}
+		if port.localErr == nil {
+			closeConnGraceful(activeConn, port.drainTimeout())
+			return
+		}
+		_ = activeConn.Close()
 	}()
 
 	for port.localErr == nil {
@@ -112,6 +136,7 @@ func (port *ConnectedPort) bufferRunner(conn net.Conn) {
 			activeConn = port.Conn
 		}
 		writeConn := activeConn
+		draining := port.closeWhenEmpty
 		port.bufferLock.Unlock()
 		if err != nil && err != io.EOF {
 			port.localErr = err
@@ -122,6 +147,9 @@ func (port *ConnectedPort) bufferRunner(conn net.Conn) {
 		}
 		if writeConn == nil {
 			break
+		}
+		if draining {
+			_ = writeConn.SetWriteDeadline(time.Now().Add(port.drainTimeout()))
 		}
 		n, err := writeConn.Write(readBuffer[:r])
 		if err != nil {
@@ -215,7 +243,12 @@ func (port *ConnectedPort) close() {
 	port.bufferCond.Broadcast()
 	port.Conn = nil
 	port.bufferLock.Unlock()
-	if conn == nil || started {
+	if conn == nil {
+		return
+	}
+	if started {
+		// Bound any in-flight write if the local peer stops reading while draining.
+		_ = conn.SetWriteDeadline(time.Now().Add(port.drainTimeout()))
 		return
 	}
 	// Close the local socket immediately when no bufferRunner was started so

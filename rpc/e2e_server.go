@@ -22,6 +22,7 @@ type E2EServer struct {
 	pool     *DataPool
 	isClosed bool
 	cd       sync.Once
+	doneCh   chan struct{}
 	isOpen   bool
 	openCond *sync.Cond
 
@@ -38,6 +39,7 @@ func (port *ConnectedPort) NewE2EServer(remoteConn net.Conn, peer Address, pool 
 		peer:       peer,
 		port:       port,
 		pool:       pool,
+		doneCh:     make(chan struct{}),
 		openCond:   sync.NewCond(&sync.Mutex{}),
 	}
 }
@@ -159,6 +161,9 @@ func (e2eServer *E2EServer) Close() {
 			e2eServer.opensslConn.Close()
 		}
 		e2eServer.isClosed = true
+		if e2eServer.doneCh != nil {
+			close(e2eServer.doneCh)
+		}
 		e2eServer.openCond.Broadcast()
 	})
 }
