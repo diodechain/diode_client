@@ -44,7 +44,7 @@ type ConnectedPort struct {
 	localBuffer    bytes.Buffer
 	bufferLock     sync.Mutex
 	bufferCond     *sync.Cond
-	bufferOnce     sync.Once
+	bufferRunning  bool
 	closedFlag     uint32
 }
 
@@ -65,19 +65,20 @@ func NewConnectedPort(requestId int64, ref string, deviceID Address, client *Cli
 	return port
 }
 
-func (port *ConnectedPort) bufferRunner() {
+func (port *ConnectedPort) bufferRunner(conn net.Conn) {
 	readBuffer := make([]byte, localBufferChunk)
 	closeWhenEmpty := 0
-
-	port.bufferLock.Lock()
-	conn := port.Conn
-	port.bufferLock.Unlock()
-	if conn == nil {
+	activeConn := conn
+	if activeConn == nil {
 		return
 	}
 	// Always close the captured local conn when this runner exits so SOCKS /
 	// ProxyCommand readers observe EOF even if port.Conn was already cleared.
-	defer conn.Close()
+	defer func() {
+		if activeConn != nil {
+			_ = activeConn.Close()
+		}
+	}()
 
 	for port.localErr == nil {
 		port.bufferLock.Lock()
@@ -107,10 +108,10 @@ func (port *ConnectedPort) bufferRunner() {
 		r, err := port.localBuffer.Read(readBuffer)
 		// Prefer the live Conn; after close() clears it, keep flushing on the
 		// captured conn until this runner exits and defer-closes it.
-		writeConn := port.Conn
-		if writeConn == nil {
-			writeConn = conn
+		if port.Conn != nil {
+			activeConn = port.Conn
 		}
+		writeConn := activeConn
 		port.bufferLock.Unlock()
 		if err != nil && err != io.EOF {
 			port.localErr = err
@@ -209,16 +210,17 @@ func (port *ConnectedPort) close() {
 	}
 	port.bufferLock.Lock()
 	conn := port.Conn
+	started := port.bufferRunning
 	port.closeWhenEmpty = true
 	port.bufferCond.Broadcast()
 	port.Conn = nil
 	port.bufferLock.Unlock()
-	if conn == nil {
+	if conn == nil || started {
 		return
 	}
-	// Close the local socket immediately so SOCKS / ssh-proxy readers observe
-	// EOF when a relay drops. Waiting only on bufferRunner used to hang forever
-	// when Conn was cleared first (or when no SendLocal had started the runner).
+	// Close the local socket immediately when no bufferRunner was started so
+	// SOCKS / ssh-proxy readers observe EOF on relay drop without hanging.
+	// When bufferRunner is running, it drains localBuffer first and closes conn.
 	_ = conn.Close()
 }
 
@@ -237,15 +239,21 @@ func (port *ConnectedPort) SendLocal(data []byte) (err error) {
 		return io.EOF
 	}
 
-	port.bufferOnce.Do(func() { go port.bufferRunner() })
-
 	port.bufferLock.Lock()
-	if port.remoteErr != nil {
+	if port.closeWhenEmpty || port.remoteErr != nil {
 		err = port.remoteErr
+		if err == nil {
+			err = io.EOF
+		}
 	} else if port.Conn == nil {
 		err = fmt.Errorf("connection not yet open")
 	} else {
 		port.localBuffer.Write(data)
+		if !port.bufferRunning {
+			port.bufferRunning = true
+			conn := port.Conn
+			go port.bufferRunner(conn)
+		}
 		port.bufferCond.Signal()
 	}
 	port.bufferLock.Unlock()
