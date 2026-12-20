@@ -668,11 +668,11 @@ func (client *Client) SubmitTicketForUsage(minBytes *big.Int) {
 		}
 
 		chainID := client.config.TicketChainID()
-		go client.createAndSubmitTicket(chainID, minUsage)
+		go client.createAndSubmitTicket(chainID, minUsage, false)
 	})
 }
 
-func (client *Client) createAndSubmitTicket(chainID, minUsage uint64) {
+func (client *Client) createAndSubmitTicket(chainID, minUsage uint64, isRetry bool) {
 	head, err := client.ticketChainHead(chainID)
 	if err != nil {
 		client.Log().Error("failed to create new ticket: %v", err)
@@ -683,15 +683,12 @@ func (client *Client) createAndSubmitTicket(chainID, minUsage uint64) {
 		if client.bq == nil || client.closed.Load() || client.s == nil {
 			return
 		}
-		ticket, err := client.newTicket(chainID, head)
+		ticket, err := client.newTicket(chainID, head, minUsage)
 		if err != nil {
 			client.Log().Error("failed to create new ticket: %v", err)
 			return
 		}
-		if ticket.TotalBytes.Uint64() < minUsage {
-			ticket.TotalBytes = new(big.Int).SetUint64(minUsage)
-		}
-		if err := client.submitTicket(ticket); err != nil {
+		if err := client.submitTicket(ticket, isRetry); err != nil {
 			client.Log().Error("failed to submit ticket: %v", err)
 			return
 		}
@@ -812,18 +809,42 @@ func parseSapphireRPCResult(method string, payload []byte) (json.RawMessage, err
 	return env.Result, nil
 }
 
-// newTicket creates a ticket from the supplied chain head.
-func (client *Client) newTicket(chainID uint64, head edge.BlockReference) (*edge.DeviceTicket, error) {
+// newTicket creates a ticket from the supplied chain head, applying minUsage and
+// epoch-rollover counter resets BEFORE signing.
+func (client *Client) newTicket(chainID uint64, head edge.BlockReference, minUsage uint64) (*edge.DeviceTicket, error) {
 	serverID, err := client.s.GetServerID()
 	if err != nil {
 		return nil, err
 	}
+
+	// Reset session byte/connection counters when crossing a ticket v2 epoch boundary
+	// so prior-epoch cumulative usage does not carry into the new epoch.
+	if chainID != config.DiodeChainID && client.lastTicket != nil && client.lastTicket.Version == 2 {
+		nextEpoch := edge.TicketEpochFromTimestamp(head.Timestamp)
+		if nextEpoch == 0 {
+			nextEpoch = 1
+		}
+		if client.lastTicket.Epoch != nextEpoch {
+			client.Log().Info("ticket epoch rolled over %d -> %d; resetting counters", client.lastTicket.Epoch, nextEpoch)
+			resetBytes := minUsage
+			if resetBytes == 0 {
+				resetBytes = ticketBound
+			}
+			client.s.setTotalBytes(resetBytes)
+			client.s.totalConnections = 1
+		}
+	}
+
 	total := client.s.TotalBytes()
+	if total < minUsage {
+		total = minUsage
+		client.s.setTotalBytes(total)
+	}
 	client.s.UpdateCounter(total)
 
 	ticket := &edge.DeviceTicket{
 		ServerID:         serverID,
-		FleetAddr:        client.config.FleetAddr,
+		FleetAddr:        client.config.TicketFleetAddr(),
 		TotalConnections: big.NewInt(int64(client.s.TotalConnections())),
 		TotalBytes:       big.NewInt(int64(total)),
 		LocalAddr:        []byte{},
@@ -854,8 +875,7 @@ func (client *Client) newTicket(chainID uint64, head edge.BlockReference) (*edge
 }
 
 // SubmitTicket submit ticket to server
-// TODO: resend when got too old error
-func (client *Client) submitTicket(ticket *edge.DeviceTicket) error {
+func (client *Client) submitTicket(ticket *edge.DeviceTicket, isRetry bool) error {
 	args := ticket.SubmitArgs()
 	call, err := client.CastContext(nil, ticket.SubmitMethod(), args...)
 	if err != nil {
@@ -872,7 +892,7 @@ func (client *Client) submitTicket(ticket *edge.DeviceTicket) error {
 			if lastTicket.Err == edge.ErrTicketTooLow {
 				ssl := client.s
 				sid, _ := ssl.GetServerID()
-				lastTicket.ApplyTooLowContext(sid, client.config.FleetAddr)
+				lastTicket.ApplyTooLowContext(sid, ticket.FleetAddr)
 
 				if !lastTicket.ValidateDeviceSig(client.config.ClientAddr) {
 					lastTicket.LocalAddr = util.DecodeForce(lastTicket.LocalAddr)
@@ -883,7 +903,17 @@ func (client *Client) submitTicket(ticket *edge.DeviceTicket) error {
 					client.SubmitTicketForUsage(lastTicket.TotalBytes)
 				}
 			} else if lastTicket.Err == edge.ErrTicketTooOld {
-				client.Log().Info("received too old ticket")
+				client.Log().Info("received too old ticket; refreshing chain head cache")
+				if ticket.ChainID == config.BaseChainID {
+					client.invalidateBaseHeadCache()
+				}
+				if !isRetry {
+					minUsage := uint64(0)
+					if ticket.TotalBytes != nil && ticket.TotalBytes.IsUint64() {
+						minUsage = ticket.TotalBytes.Uint64()
+					}
+					go client.createAndSubmitTicket(client.config.TicketChainID(), minUsage, true)
+				}
 			}
 		}
 	}()

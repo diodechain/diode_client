@@ -5,11 +5,17 @@ package rpc
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"math/big"
 	"testing"
 	"time"
 
 	"github.com/diodechain/diode_client/config"
+	"github.com/diodechain/diode_client/crypto"
 	"github.com/diodechain/diode_client/edge"
+	"github.com/diodechain/diode_client/util"
 )
 
 func TestApplyTicketChainReferenceUsesBaseHead(t *testing.T) {
@@ -204,5 +210,84 @@ func TestBaseTicketChainHeadUsesFreshCache(t *testing.T) {
 	got.Hash[0] ^= 0xff
 	if got.Hash[0] == client.baseHead.Hash[0] {
 		t.Fatal("cached block hash was not copied")
+	}
+}
+
+func TestInvalidateBaseHeadCacheClearsFreshCache(t *testing.T) {
+	client := cachedBaseHeadClient(1_785_888_000)
+	if client.baseHeadAt.IsZero() {
+		t.Fatal("expected non-zero baseHeadAt")
+	}
+	client.invalidateBaseHeadCache()
+	if !client.baseHeadAt.IsZero() {
+		t.Fatal("expected invalidateBaseHeadCache to clear baseHeadAt")
+	}
+}
+
+func TestNewTicketSignsMinUsageAndRollsOverEpoch(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(crypto.S256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() failed: %v", err)
+	}
+	pub := elliptic.Marshal(crypto.S256(), priv.PublicKey.X, priv.PublicKey.Y)
+	addr := util.PubkeyToAddress(pub)
+	serverID := edge.Address{0xaa}
+
+	cfg := &config.Config{
+		ChainID:    config.BaseChainID,
+		FleetAddr:  config.DiodeL1DefaultFleetAddr,
+		ClientAddr: addr,
+	}
+	logger, _ := config.NewLogger(cfg)
+	cfg.Logger = &logger
+
+	prevAppConfig := config.AppConfig
+	config.AppConfig = cfg
+	t.Cleanup(func() { config.AppConfig = prevAppConfig })
+
+	client := &Client{
+		config:    cfg,
+		clientMan: NewClientManager(cfg),
+		s: &SSL{
+			clientPrivKey:    priv,
+			serverID:         serverID,
+			totalBytes:       1_000,
+			totalConnections: 5,
+		},
+	}
+
+	head1 := edge.BlockReference{Number: 100, Timestamp: 693 * edge.TicketEpochSeconds}
+	t1, err := client.newTicket(config.BaseChainID, head1, 250_000)
+	if err != nil {
+		t.Fatalf("newTicket() epoch 693 failed: %v", err)
+	}
+	if t1.FleetAddr != config.BaseDefaultFleetAddr {
+		t.Fatalf("ticket fleet = %s, want Base DevFleet %s", t1.FleetAddr.HexString(), config.BaseDefaultFleetAddr.HexString())
+	}
+	if t1.TotalBytes.Uint64() != 250_000 {
+		t.Fatalf("ticket totalBytes = %d, want 250000", t1.TotalBytes.Uint64())
+	}
+	if !t1.ValidateDeviceSig(addr) {
+		t.Fatal("ticket signature invalid after applying minUsage")
+	}
+
+	// Simulate epoch rollover with carried-over counters.
+	client.lastTicket = t1
+	head2 := edge.BlockReference{Number: 200, Timestamp: 694 * edge.TicketEpochSeconds}
+	t2, err := client.newTicket(config.BaseChainID, head2, 0)
+	if err != nil {
+		t.Fatalf("newTicket() epoch 694 failed: %v", err)
+	}
+	if t2.Epoch != 694 {
+		t.Fatalf("ticket epoch = %d, want 694", t2.Epoch)
+	}
+	if t2.TotalConnections.Uint64() != 1 {
+		t.Fatalf("expected totalConnections reset to 1, got %d", t2.TotalConnections.Uint64())
+	}
+	if t2.TotalBytes.Cmp(big.NewInt(int64(ticketBound))) != 0 {
+		t.Fatalf("expected totalBytes reset to %d, got %s", ticketBound, t2.TotalBytes.String())
+	}
+	if !t2.ValidateDeviceSig(addr) {
+		t.Fatal("rolled-over ticket signature invalid")
 	}
 }

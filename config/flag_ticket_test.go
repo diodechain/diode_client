@@ -47,3 +47,31 @@ func TestUsesTicketV1DiodeChain(t *testing.T) {
 		t.Fatalf("TicketChainID() = %d", cfg.TicketChainID())
 	}
 }
+
+func TestTicketFleetAddrDefaultsAndRemapsLegacy(t *testing.T) {
+	if DefaultFleetAddr != BaseDefaultFleetAddr {
+		t.Fatalf("DefaultFleetAddr = %s, want Base %s", DefaultFleetAddr.HexString(), BaseDefaultFleetAddr.HexString())
+	}
+
+	custom := Address{0x11, 0x22, 0x33}
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+		want Address
+	}{
+		{"nil defaults to Base DevFleet", nil, BaseDefaultFleetAddr},
+		{"Base unset defaults to Base DevFleet", &Config{ChainID: BaseChainID}, BaseDefaultFleetAddr},
+		{"Base remaps Diode L1 DevFleet", &Config{ChainID: BaseChainID, FleetAddr: DiodeL1DefaultFleetAddr}, BaseDefaultFleetAddr},
+		{"Base remaps Moonbeam DevFleet", &Config{ChainID: BaseChainID, FleetAddr: MoonbeamDefaultFleetAddr}, BaseDefaultFleetAddr},
+		{"Moonbeam maps to Base DevFleet", &Config{ChainID: MoonbeamChainID, FleetAddr: MoonbeamDefaultFleetAddr}, BaseDefaultFleetAddr},
+		{"Base preserves custom fleet", &Config{ChainID: BaseChainID, FleetAddr: custom}, custom},
+		{"Diode L1 remaps Base DevFleet", &Config{ChainID: DiodeChainID, FleetAddr: BaseDefaultFleetAddr}, DiodeL1DefaultFleetAddr},
+		{"Diode L1 preserves custom fleet", &Config{ChainID: DiodeChainID, FleetAddr: custom}, custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.TicketFleetAddr(); got != tc.want {
+				t.Fatalf("TicketFleetAddr() = %s, want %s", got.HexString(), tc.want.HexString())
+			}
+		})
+	}
+}

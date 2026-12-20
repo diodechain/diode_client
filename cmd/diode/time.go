@@ -39,8 +39,12 @@ func timeHandler() (err error) {
 			return ErrFailedToFetchHeader
 		}
 
+		avgBlockTime := averageBlockTime
+		if cfg.TicketChainID() == config.BaseChainID {
+			avgBlockTime = 2
+		}
 		t0 := head.Timestamp
-		t1 := t0 + uint64(rpc.WindowSize()*averageBlockTime)
+		t1 := t0 + uint64(rpc.WindowSize()*avgBlockTime)
 
 		tm0 := time.Unix(int64(t0), 0)
 		tm1 := time.Unix(int64(t1), 0)

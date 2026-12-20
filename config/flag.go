@@ -38,10 +38,17 @@ const (
 )
 
 var (
-	AppConfig                  *Config
-	NullAddr                   util.Address = [20]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-	DefaultFleetAddr                        = [20]byte{96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
-	errConfigNotLoadedFromFile              = fmt.Errorf("config wasn't loaded from file")
+	AppConfig *Config
+	NullAddr  util.Address = [20]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	// DiodeL1DefaultFleetAddr is the legacy Diode L1 DevFleetContract address.
+	DiodeL1DefaultFleetAddr Address = [20]byte{0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	// MoonbeamDefaultFleetAddr is the retired Moonbeam DevFleetContract proxy address.
+	MoonbeamDefaultFleetAddr Address = [20]byte{0x8a, 0xfe, 0x08, 0xd3, 0x33, 0xf7, 0x85, 0xc8, 0x18, 0x19, 0x9a, 0x5b, 0xdc, 0x7a, 0x52, 0xac, 0x6f, 0xfc, 0x49, 0x2a}
+	// BaseDefaultFleetAddr is the Base DevFleetContract proxy address.
+	BaseDefaultFleetAddr Address = [20]byte{0x5c, 0x6e, 0xd8, 0x19, 0x88, 0x6b, 0x77, 0x01, 0x7b, 0xaa, 0xf8, 0x1e, 0xf0, 0xe7, 0xab, 0xea, 0xcb, 0x17, 0xbd, 0x1d}
+	// DefaultFleetAddr defaults to Base DevFleetContract for ticket v2 on Base.
+	DefaultFleetAddr           Address = BaseDefaultFleetAddr
+	errConfigNotLoadedFromFile         = fmt.Errorf("config wasn't loaded from file")
 )
 
 // Address represents an Ethereum address
@@ -386,6 +393,31 @@ func (cfg *Config) TicketChainID() uint64 {
 		return DefaultChainID
 	}
 	return cfg.ChainID
+}
+
+// TicketFleetAddr returns the effective fleet contract address for the active ticket chain.
+// Legacy default fleet addresses from retired Moonbeam or Diode L1 are remapped to Base's
+// DevFleetContract when signing Base tickets; custom fleet addresses are preserved.
+func (cfg *Config) TicketFleetAddr() Address {
+	if cfg == nil {
+		return DefaultFleetAddr
+	}
+	fleet := cfg.FleetAddr
+	switch cfg.TicketChainID() {
+	case BaseChainID:
+		if fleet == NullAddr || fleet == DiodeL1DefaultFleetAddr || fleet == MoonbeamDefaultFleetAddr {
+			return BaseDefaultFleetAddr
+		}
+	case DiodeChainID:
+		if fleet == NullAddr || fleet == BaseDefaultFleetAddr || fleet == MoonbeamDefaultFleetAddr {
+			return DiodeL1DefaultFleetAddr
+		}
+	default:
+		if fleet == NullAddr {
+			return DefaultFleetAddr
+		}
+	}
+	return fleet
 }
 
 // UsesTicketV1 reports whether tickets should use the legacy Diode L1 (v1) format.

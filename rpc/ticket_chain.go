@@ -138,6 +138,12 @@ func (client *Client) baseTicketChainHead() (edge.BlockReference, error) {
 	return cloneBlockReference(header), nil
 }
 
+func (client *Client) invalidateBaseHeadCache() {
+	client.ticketHeadMu.Lock()
+	client.baseHeadAt = time.Time{}
+	client.ticketHeadMu.Unlock()
+}
+
 func cloneBlockReference(reference edge.BlockReference) edge.BlockReference {
 	reference.Hash = append([]byte(nil), reference.Hash...)
 	return reference
