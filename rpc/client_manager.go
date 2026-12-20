@@ -56,11 +56,17 @@ type ClientManager struct {
 const (
 	hostConnectRetryMin = 5 * time.Second
 	hostConnectRetryMax = 60 * time.Second
+	// relaySessionMin is how long a connected relay must stay up before a drop
+	// is treated as a normal disconnect. Shorter sessions get one immediate
+	// retry, then the same host backoff as a failed dial.
+	relaySessionMin = 30 * time.Second
 )
 
 type hostConnectRetry struct {
 	backoff    Backoff
 	retryAfter time.Time
+	// shortLived counts connects that died before relaySessionMin.
+	shortLived int
 }
 
 type nodeRequest struct {
@@ -494,6 +500,50 @@ func (cm *ClientManager) clearHostConnectRetry(host string) {
 	delete(cm.hostConnectRetries, host)
 }
 
+// noteHostConnected clears dial backoff for a host that reached the relay map.
+// shortLived is left in place until the session proves stable.
+func (cm *ClientManager) noteHostConnected(host string) {
+	state := cm.hostConnectRetries[host]
+	if state == nil {
+		return
+	}
+	state.retryAfter = time.Time{}
+}
+
+// noteHostSessionEnded applies connect backoff after a host fails to stay up.
+// A session shorter than relaySessionMin is allowed one immediate repeat.
+func (cm *ClientManager) noteHostSessionEnded(host string, connected bool, connectedAt time.Time) {
+	if host == "" {
+		return
+	}
+	if !connected {
+		cm.recordHostConnectFailure(host)
+		return
+	}
+	if !connectedAt.IsZero() && time.Since(connectedAt) >= relaySessionMin {
+		cm.clearHostConnectRetry(host)
+		return
+	}
+
+	state, ok := cm.hostConnectRetries[host]
+	if !ok {
+		state = &hostConnectRetry{
+			backoff: Backoff{
+				Min:    hostConnectRetryMin,
+				Max:    hostConnectRetryMax,
+				Factor: 2,
+				Jitter: true,
+			},
+		}
+		cm.hostConnectRetries[host] = state
+	}
+	if state.shortLived >= 1 {
+		cm.recordHostConnectFailure(host)
+		return
+	}
+	state.shortLived++
+}
+
 func (cm *ClientManager) refillClients() {
 	for len(cm.clients) < cm.targetClients {
 		if !cm.doAddClient() {
@@ -563,7 +613,11 @@ func (cm *ClientManager) startClient(host string) *Client {
 		}
 		cm.Config.Logger.Debug("Added relay#%d [%s] @ %s", n, nodeID.HexString(), host)
 		cm.srv.Cast(func() {
-			cm.clearHostConnectRetry(host)
+			if client.Closing() {
+				return
+			}
+			client.connectedAt = time.Now()
+			cm.noteHostConnected(host)
 			cm.clientMap[nodeID] = client
 			for _, c := range cm.waitingAny {
 				c.ReRun()
@@ -590,9 +644,11 @@ func (cm *ClientManager) detachClient(client *Client) {
 		return
 	}
 	cm.srv.Cast(func() {
+		wasTracked := false
 		wasConnected := false
 		for key, c := range cm.clientMap {
 			if c == client {
+				wasTracked = true
 				wasConnected = true
 				delete(cm.clientMap, key)
 				break
@@ -600,12 +656,14 @@ func (cm *ClientManager) detachClient(client *Client) {
 		}
 		for idx, c := range cm.clients {
 			if c == client {
+				wasTracked = true
 				cm.clients = append(cm.clients[:idx], cm.clients[idx+1:]...)
 				break
 			}
 		}
 		for key, req := range cm.waitingNode {
 			if req.client == client {
+				wasTracked = true
 				for _, w := range req.waiting {
 					w.ReRun()
 				}
@@ -614,9 +672,11 @@ func (cm *ClientManager) detachClient(client *Client) {
 			}
 		}
 
-		if !wasConnected {
-			cm.recordHostConnectFailure(client.host)
+		if !wasTracked {
+			return
 		}
+
+		cm.noteHostSessionEnded(client.host, wasConnected, client.connectedAt)
 		cm.refillClients()
 
 		if cm.targetClients == 0 {
@@ -721,23 +781,40 @@ func (cm *ClientManager) connect(nodeID util.Address, host string) (ret *Client,
 		return nil, fmt.Errorf("connect() error: Host is nil")
 	}
 
-	err = cm.srv.Call2Timeout(func(r *genserver.Reply) bool {
+	var connectClient *Client
+	var connectErr error
+	callErr := cm.srv.Call2Timeout(func(r *genserver.Reply) bool {
 		if client, ok := cm.clientMap[nodeID]; ok && client != nil && !client.Closing() {
-			ret = client
+			connectClient = client
 			return true
 		}
 
-		if cm.waitingNode[nodeID] == nil {
-			cm.waitingNode[nodeID] = &nodeRequest{host: host}
-		}
 		req := cm.waitingNode[nodeID]
-		for _, w := range req.waiting {
-			if w == r {
-				ret = nil
-				err = fmt.Errorf("connection failed")
-				return true
+		if req != nil {
+			for _, w := range req.waiting {
+				if w == r {
+					connectErr = fmt.Errorf("connection failed")
+					return true
+				}
 			}
 		}
+
+		if req == nil || req.client == nil || req.client.Closing() {
+			targetHost := host
+			if req != nil && req.host != "" {
+				targetHost = req.host
+			}
+			if !cm.hostConnectRetryReady(targetHost) {
+				connectErr = fmt.Errorf("relay %s is in connect backoff", targetHost)
+				return true
+			}
+			if req == nil {
+				req = &nodeRequest{host: targetHost}
+				cm.waitingNode[nodeID] = req
+			}
+			req.client = cm.startClient(req.host)
+		}
+
 		req.waiting = append(req.waiting, r)
 
 		go func() {
@@ -760,11 +837,15 @@ func (cm *ClientManager) connect(nodeID util.Address, host string) (ret *Client,
 			})
 		}()
 
-		if req.client == nil || req.client.Closing() {
-			req.client = cm.startClient(req.host)
-		}
 		return false
 	}, 15*time.Second)
+
+	if callErr != nil {
+		err = callErr
+	} else {
+		ret = connectClient
+		err = connectErr
+	}
 
 	if err != nil {
 		waiters := -1
