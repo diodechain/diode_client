@@ -86,6 +86,9 @@ type Client struct {
 
 	portOpen2Handler atomic.Value
 
+	// connectedAt is owned by ClientManager.srv and set when the relay enters clientMap.
+	connectedAt time.Time
+
 	callContextHook func(method string, args ...interface{}) (interface{}, error)
 }
 
@@ -444,12 +447,13 @@ func (client *Client) validateNetwork() error {
 		return err
 	}
 
-	blockrange := []uint64{}
-	for _, block := range blocks {
-		// due to blocks order by block number, break loop here
-		blockrange = append(blockrange, block.Number())
+	if len(blocks) == 0 {
+		client.Log().Debug("received blockrange: empty")
+	} else {
+		first := blocks[0].Number()
+		last := blocks[len(blocks)-1].Number()
+		client.Log().Debug("received blockrange: %d-%d (%d)", first, last, len(blocks))
 	}
-	client.Log().Debug("received blockrange: %v (%v)", blockrange, len(blockrange))
 
 	for _, block := range blocks {
 		// due to blocks order by block number, break loop here
@@ -457,6 +461,7 @@ func (client *Client) validateNetwork() error {
 			break
 		}
 		if err := win.AddBlock(block, true); err != nil {
+			logBlockrangeDetail(client, blocks)
 			return err
 		}
 	}
@@ -464,6 +469,7 @@ func (client *Client) validateNetwork() error {
 	newlvbn, _ := win.Last()
 	if newlvbn == lvbn {
 		if peak-windowSize > lvbn {
+			logBlockrangeDetail(client, blocks)
 			return fmt.Errorf("couldn't validate any new blocks %v < %v", lvbn, peak)
 		}
 	}
@@ -473,6 +479,21 @@ func (client *Client) validateNetwork() error {
 	}
 	client.storeLastValid()
 	return nil
+}
+
+func logBlockrangeDetail(client *Client, blocks []blockquick.BlockHeader) {
+	if client.config == nil || (!client.config.Debug && !client.config.LogDateTime) {
+		return
+	}
+	if len(blocks) == 0 {
+		client.Log().Debug("received blockrange detail: empty")
+		return
+	}
+	numbers := make([]uint64, len(blocks))
+	for i, block := range blocks {
+		numbers[i] = block.Number()
+	}
+	client.Log().Debug("received blockrange detail: %v", numbers)
 }
 
 /**
