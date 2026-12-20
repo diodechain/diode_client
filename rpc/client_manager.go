@@ -542,6 +542,9 @@ func (cm *ClientManager) noteHostSessionEnded(host string, connected bool, conne
 		return
 	}
 	state.shortLived++
+	// Clear any stale retryAfter (e.g. from a concurrent dial failure for the same host)
+	// so the first short-lived session still gets its one immediate retry.
+	state.retryAfter = time.Time{}
 }
 
 func (cm *ClientManager) refillClients() {

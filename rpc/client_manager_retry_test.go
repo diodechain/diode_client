@@ -102,6 +102,36 @@ func TestShortLivedRelaySessionAllowsOneImmediateRetry(t *testing.T) {
 	})
 }
 
+func TestShortLivedRelaySessionClearsStaleRetryAfter(t *testing.T) {
+	// Not parallel: mutates global config.AppConfig (same pattern as client_manager_getdefault_test.go).
+	cm := newRetryTestManager(t)
+	host := "diode://0xdead@race.example:41046"
+
+	cm.srv.Call(func() {
+		// Simulate a concurrent dial failure setting retryAfter while another
+		// client for the same host is connected (shortLived is still 0).
+		cm.recordHostConnectFailure(host)
+		if cm.hostConnectRetryReady(host) {
+			t.Fatal("expected host to be in backoff after dial failure")
+		}
+
+		cm.noteHostSessionEnded(host, true, time.Now())
+		if !cm.hostConnectRetryReady(host) {
+			t.Fatalf("first short session should clear stale retryAfter, got %#v", cm.hostConnectRetries[host])
+		}
+		state := cm.hostConnectRetries[host]
+		if state == nil || state.shortLived != 1 {
+			t.Fatalf("expected shortLived=1, got %#v", state)
+		}
+
+		// A subsequent short session must re-enter backoff.
+		cm.noteHostSessionEnded(host, true, time.Now())
+		if cm.hostConnectRetryReady(host) {
+			t.Fatal("second short session should re-enter connect backoff")
+		}
+	})
+}
+
 func TestDetachClientIsIdempotentAcrossCloseAndTerminate(t *testing.T) {
 	// Not parallel: mutates global config.AppConfig (same pattern as client_manager_getdefault_test.go).
 	cm := newRetryTestManager(t)
