@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -58,8 +59,11 @@ func (conn *E2EConn) Close() (err error) {
 // forcing the underlying server closed.
 func (conn *E2EConn) CloseGraceful(timeout time.Duration) (err error) {
 	conn.cd.Do(func() {
-		if conn.e2eServer != nil && conn.e2eServer.remoteConn != nil && timeout > 0 {
-			_ = conn.e2eServer.remoteConn.SetWriteDeadline(time.Now().Add(timeout))
+		if conn.e2eServer != nil {
+			atomic.StoreUint32(&conn.e2eServer.draining, 1)
+			if conn.e2eServer.remoteConn != nil && timeout > 0 {
+				_ = conn.e2eServer.remoteConn.SetWriteDeadline(time.Now().Add(timeout))
+			}
 		}
 		if conn.Conn != nil {
 			_ = conn.Conn.Close()

@@ -49,6 +49,7 @@ type ConnectedPort struct {
 	bufferLock        sync.Mutex
 	bufferCond        *sync.Cond
 	bufferRunning     bool
+	bufferDone        chan struct{}
 	closedFlag        uint32
 }
 
@@ -84,7 +85,8 @@ func NewConnectedPort(requestId int64, ref string, deviceID Address, client *Cli
 	return port
 }
 
-func (port *ConnectedPort) bufferRunner(conn net.Conn) {
+func (port *ConnectedPort) bufferRunner(conn net.Conn, done chan struct{}) {
+	defer close(done)
 	readBuffer := make([]byte, localBufferChunk)
 	closeWhenEmpty := 0
 	activeConn := conn
@@ -284,8 +286,10 @@ func (port *ConnectedPort) SendLocal(data []byte) (err error) {
 		port.localBuffer.Write(data)
 		if !port.bufferRunning {
 			port.bufferRunning = true
+			done := make(chan struct{})
+			port.bufferDone = done
 			conn := port.Conn
-			go port.bufferRunner(conn)
+			go port.bufferRunner(conn, done)
 		}
 		port.bufferCond.Signal()
 	}
@@ -310,15 +314,22 @@ func (port *ConnectedPort) Copy() {
 			done <- struct{}{}
 			return
 		}
+		conn := port.Conn
 		port.isCopying = true
 		go func() {
-			io.Copy(&remoteWriter{port}, port.Conn)
+			io.Copy(&remoteWriter{port}, conn)
 			port.Close()
 			done <- struct{}{}
 		}()
 	})
 	<-done
 	port.Shutdown()
+	port.bufferLock.Lock()
+	bufferDone := port.bufferDone
+	port.bufferLock.Unlock()
+	if bufferDone != nil {
+		<-bufferDone
+	}
 }
 
 // ClientLocalAddr returns the local address of the connected client

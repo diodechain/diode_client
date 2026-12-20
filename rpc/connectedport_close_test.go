@@ -343,3 +343,122 @@ func TestE2EConnCloseGracefulDrainsBeforeClosingRemote(t *testing.T) {
 		t.Fatalf("CloseGraceful took too long: %v", time.Since(start))
 	}
 }
+
+func TestConnectedPortCopyWaitsForGracefulDrain(t *testing.T) {
+	prev := config.AppConfig
+	defer func() { config.AppConfig = prev }()
+
+	cfg := &config.Config{Debug: true}
+	logger, err := config.NewLogger(cfg)
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+	cfg.Logger = &logger
+	config.AppConfig = cfg
+
+	pool := NewPool()
+	client := NewClient("127.0.0.1:1", nil, cfg, pool)
+
+	pipeClient, pipeServer := net.Pipe()
+	remoteLocal, remotePeer := net.Pipe()
+	defer remotePeer.Close()
+
+	e2e := &E2EServer{
+		remoteConn: remoteLocal,
+		localConn:  pipeClient,
+		doneCh:     make(chan struct{}),
+		openCond:   sync.NewCond(&sync.Mutex{}),
+	}
+	port := NewConnectedPort(1, "ref6", util.Address{6}, client, 80)
+	port.Conn = NewE2EConn(e2e)
+
+	// Send bytes through SendLocal, then trigger graceful drain with a delayed tail write.
+	tail := []byte("final-decrypted-bytes")
+	if err := port.SendLocal([]byte("payload")); err != nil {
+		t.Fatalf("SendLocal: %v", err)
+	}
+
+	tailDelivered := make(chan struct{})
+	go func() {
+		buf := make([]byte, 64)
+		_, _ = pipeServer.Read(buf) // reads "payload"
+		_, _ = pipeServer.Read(buf) // waits for CloseGraceful to close pipeClient
+		time.Sleep(60 * time.Millisecond)
+		_, _ = remoteLocal.Write(tail)
+		close(tailDelivered)
+		e2e.Close()
+	}()
+
+	go func() {
+		_, _ = io.ReadAll(remotePeer)
+	}()
+
+	copyDone := make(chan struct{})
+	go func() {
+		port.Copy()
+		close(copyDone)
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	if err := port.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	<-copyDone
+	select {
+	case <-tailDelivered:
+	default:
+		t.Fatal("ConnectedPort.Copy returned before E2E graceful drain delivered tail")
+	}
+}
+
+type halfClosedRemoteConn struct {
+	net.Conn
+}
+
+func (c halfClosedRemoteConn) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func TestE2EServerCopyConnectionsWaitsForDownloadWhenDraining(t *testing.T) {
+	sslLocal, sslPeer := net.Pipe()
+	remoteLocal, remotePeer := net.Pipe()
+	defer sslPeer.Close()
+	defer remotePeer.Close()
+
+	e2e := &E2EServer{draining: 1}
+	copyDone := make(chan struct{})
+	go func() {
+		// Read on halfClosedRemoteConn immediately returns io.EOF (uploadDone fires first).
+		e2e.copyConnections(sslLocal, halfClosedRemoteConn{remoteLocal})
+		close(copyDone)
+	}()
+
+	tail := []byte("tail-after-upload-eof")
+	readDone := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(remotePeer)
+		readDone <- data
+	}()
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_, _ = sslPeer.Write(tail)
+		_ = sslPeer.Close()
+	}()
+
+	select {
+	case got := <-readDone:
+		if !bytes.Equal(got, tail) {
+			t.Fatalf("got %q, want %q", got, tail)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for download tail")
+	}
+
+	select {
+	case <-copyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("copyConnections did not return after download EOF")
+	}
+}

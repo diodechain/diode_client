@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/diodechain/diode_client/config"
@@ -23,6 +24,7 @@ type E2EServer struct {
 	isClosed bool
 	cd       sync.Once
 	doneCh   chan struct{}
+	draining uint32
 	isOpen   bool
 	openCond *sync.Cond
 
@@ -93,10 +95,9 @@ func (e2eServer *E2EServer) internalConnect(fn func(net.Conn, *openssl.Ctx) (*op
 			e2eServer.Close()
 			return
 		}
-		tunnel := NewTunnel(conn, e2eServer.remoteConn)
 		e2eServer.isOpen = true
 		e2eServer.openCond.Broadcast()
-		tunnel.Copy()
+		e2eServer.copyConnections(conn, e2eServer.remoteConn)
 		if e2eServer.storeSession && e2eServer.opensslConn != nil {
 			session, err := e2eServer.opensslConn.GetSession()
 			if err == nil && session != nil {
@@ -107,6 +108,28 @@ func (e2eServer *E2EServer) internalConnect(fn func(net.Conn, *openssl.Ctx) (*op
 		e2eServer.Close()
 	}()
 	return nil
+}
+
+func (e2eServer *E2EServer) copyConnections(sslConn, remoteConn net.Conn) {
+	downloadDone := make(chan struct{})
+	uploadDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(remoteConn, sslConn)
+		close(downloadDone)
+	}()
+	go func() {
+		_, _ = io.Copy(sslConn, remoteConn)
+		close(uploadDone)
+	}()
+	select {
+	case <-downloadDone:
+	case <-uploadDone:
+		if atomic.LoadUint32(&e2eServer.draining) != 0 {
+			<-downloadDone
+		}
+	}
+	_ = sslConn.Close()
+	_ = remoteConn.Close()
 }
 
 // InternalServerConnect create tunnels to bridge openssl server connection to diode network
