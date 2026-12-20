@@ -31,7 +31,10 @@ func init() {
 }
 
 func doInit(cfg *config.Config, client *rpc.Client) error {
-	if cfg.FleetAddr != config.DefaultFleetAddr {
+	if cfg.TicketChainID() != config.DiodeChainID {
+		return fmt.Errorf("diode init/reset only deploys legacy Diode L1 fleet contracts (chain_id %d); on Base (%d) create a fleet via FleetContractFactory and configure its address", config.DiodeChainID, config.BaseChainID)
+	}
+	if cfg.TicketFleetAddr() != config.DiodeL1DefaultFleetAddr {
 		cfg.PrintInfo("Your client has been already initialized, try to publish or browse through Diode Network.")
 		return nil
 	}
@@ -110,7 +113,10 @@ func doInit(cfg *config.Config, client *rpc.Client) error {
 }
 
 func doInitExp(cfg *config.Config, client *rpc.Client) error {
-	if cfg.FleetAddr != config.DefaultFleetAddr {
+	if cfg.TicketChainID() != config.DiodeChainID {
+		return fmt.Errorf("diode init/reset only deploys legacy Diode L1 fleet contracts (chain_id %d); on Base (%d) create a fleet via FleetContractFactory and configure its address", config.DiodeChainID, config.BaseChainID)
+	}
+	if cfg.TicketFleetAddr() != config.DiodeL1DefaultFleetAddr {
 		cfg.PrintInfo("Your client has been already initialized, try to publish or browse through Diode Network.")
 		return nil
 	}
