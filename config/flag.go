@@ -420,6 +420,12 @@ func (cfg *Config) TicketFleetAddr() Address {
 	return fleet
 }
 
+// IsDefaultFleetAddr reports whether addr is one of the known open DevFleet defaults
+// (Base, legacy Diode L1, or retired Moonbeam).
+func IsDefaultFleetAddr(addr Address) bool {
+	return addr == BaseDefaultFleetAddr || addr == DiodeL1DefaultFleetAddr || addr == MoonbeamDefaultFleetAddr
+}
+
 // UsesTicketV1 reports whether tickets should use the legacy Diode L1 (v1) format.
 func (cfg *Config) UsesTicketV1() bool {
 	return cfg.TicketChainID() == DiodeChainID

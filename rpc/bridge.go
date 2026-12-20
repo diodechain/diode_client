@@ -271,7 +271,7 @@ func (client *Client) isAllowlisted(port *config.Port, addr Address) bool {
 	case config.PublicPublishedMode:
 		return true
 	case config.ProtectedPublishedMode:
-		allowFleets := []Address{client.config.FleetAddr}
+		allowFleets := []Address{client.config.TicketFleetAddr()}
 		if len(port.Allowlist) > 0 {
 			allowFleets = make([]Address, len(port.Allowlist))
 			i := 0

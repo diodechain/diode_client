@@ -6,7 +6,6 @@ package rpc
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"math/big"
 	"testing"
@@ -229,7 +228,7 @@ func TestNewTicketSignsMinUsageAndRollsOverEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKey() failed: %v", err)
 	}
-	pub := elliptic.Marshal(crypto.S256(), priv.PublicKey.X, priv.PublicKey.Y)
+	pub := crypto.MarshalPubkey(&priv.PublicKey)
 	addr := util.PubkeyToAddress(pub)
 	serverID := edge.Address{0xaa}
 
@@ -271,10 +270,11 @@ func TestNewTicketSignsMinUsageAndRollsOverEpoch(t *testing.T) {
 		t.Fatal("ticket signature invalid after applying minUsage")
 	}
 
-	// Simulate epoch rollover with carried-over counters.
+	// Simulate epoch rollover with carried-over counters and stale prior-epoch minUsage
+	// (such as an ErrTicketTooOld retry crossing an epoch boundary).
 	client.lastTicket = t1
 	head2 := edge.BlockReference{Number: 200, Timestamp: 694 * edge.TicketEpochSeconds}
-	t2, err := client.newTicket(config.BaseChainID, head2, 0)
+	t2, err := client.newTicket(config.BaseChainID, head2, 250_000)
 	if err != nil {
 		t.Fatalf("newTicket() epoch 694 failed: %v", err)
 	}

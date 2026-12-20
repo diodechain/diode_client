@@ -826,12 +826,9 @@ func (client *Client) newTicket(chainID uint64, head edge.BlockReference, minUsa
 		}
 		if client.lastTicket.Epoch != nextEpoch {
 			client.Log().Info("ticket epoch rolled over %d -> %d; resetting counters", client.lastTicket.Epoch, nextEpoch)
-			resetBytes := minUsage
-			if resetBytes == 0 {
-				resetBytes = ticketBound
-			}
-			client.s.setTotalBytes(resetBytes)
+			client.s.setTotalBytes(ticketBound)
 			client.s.totalConnections = 1
+			minUsage = 0
 		}
 	}
 
@@ -1767,7 +1764,7 @@ func (client *Client) ResolveDiodeAccountType(addr Address) (string, error) {
 
 // IsDeviceAllowlisted returns is given address allowlisted
 func (client *Client) IsDeviceAllowlisted(fleetAddr Address, clientAddr Address) bool {
-	if fleetAddr == config.DefaultFleetAddr {
+	if config.IsDefaultFleetAddr(fleetAddr) {
 		return true
 	}
 	key := contract.DeviceAllowlistKey(clientAddr)
