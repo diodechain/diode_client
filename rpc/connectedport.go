@@ -21,7 +21,10 @@ import (
 	"github.com/dominicletz/genserver"
 )
 
-const localBufferChunk = 64 * 1024
+const (
+	localBufferChunk         = 64 * 1024
+	defaultDrainWriteTimeout = 30 * time.Second
+)
 
 type ConnectedPort struct {
 	srv *genserver.GenServer
@@ -40,12 +43,29 @@ type ConnectedPort struct {
 	localErr         error
 	host             string
 
-	closeWhenEmpty bool
-	localBuffer    bytes.Buffer
-	bufferLock     sync.Mutex
-	bufferCond     *sync.Cond
-	bufferOnce     sync.Once
-	closedFlag     uint32
+	closeWhenEmpty    bool
+	drainWriteTimeout time.Duration
+	localBuffer       bytes.Buffer
+	bufferLock        sync.Mutex
+	bufferCond        *sync.Cond
+	bufferRunning     bool
+	bufferDone        chan struct{}
+	closedFlag        uint32
+}
+
+func (port *ConnectedPort) drainTimeout() time.Duration {
+	if port.drainWriteTimeout > 0 {
+		return port.drainWriteTimeout
+	}
+	return defaultDrainWriteTimeout
+}
+
+func closeConnGraceful(conn net.Conn, timeout time.Duration) {
+	if e2e, ok := conn.(*E2EConn); ok {
+		_ = e2e.CloseGraceful(timeout)
+		return
+	}
+	_ = conn.Close()
 }
 
 // New returns a new connected port
@@ -65,19 +85,26 @@ func NewConnectedPort(requestId int64, ref string, deviceID Address, client *Cli
 	return port
 }
 
-func (port *ConnectedPort) bufferRunner() {
+func (port *ConnectedPort) bufferRunner(conn net.Conn, done chan struct{}) {
+	defer close(done)
 	readBuffer := make([]byte, localBufferChunk)
 	closeWhenEmpty := 0
-
-	port.bufferLock.Lock()
-	conn := port.Conn
-	port.bufferLock.Unlock()
-	if conn == nil {
+	activeConn := conn
+	if activeConn == nil {
 		return
 	}
 	// Always close the captured local conn when this runner exits so SOCKS /
 	// ProxyCommand readers observe EOF even if port.Conn was already cleared.
-	defer conn.Close()
+	defer func() {
+		if activeConn == nil {
+			return
+		}
+		if port.localErr == nil {
+			closeConnGraceful(activeConn, port.drainTimeout())
+			return
+		}
+		_ = activeConn.Close()
+	}()
 
 	for port.localErr == nil {
 		port.bufferLock.Lock()
@@ -107,10 +134,11 @@ func (port *ConnectedPort) bufferRunner() {
 		r, err := port.localBuffer.Read(readBuffer)
 		// Prefer the live Conn; after close() clears it, keep flushing on the
 		// captured conn until this runner exits and defer-closes it.
-		writeConn := port.Conn
-		if writeConn == nil {
-			writeConn = conn
+		if port.Conn != nil {
+			activeConn = port.Conn
 		}
+		writeConn := activeConn
+		draining := port.closeWhenEmpty
 		port.bufferLock.Unlock()
 		if err != nil && err != io.EOF {
 			port.localErr = err
@@ -121,6 +149,9 @@ func (port *ConnectedPort) bufferRunner() {
 		}
 		if writeConn == nil {
 			break
+		}
+		if draining {
+			_ = writeConn.SetWriteDeadline(time.Now().Add(port.drainTimeout()))
 		}
 		n, err := writeConn.Write(readBuffer[:r])
 		if err != nil {
@@ -209,6 +240,7 @@ func (port *ConnectedPort) close() {
 	}
 	port.bufferLock.Lock()
 	conn := port.Conn
+	started := port.bufferRunning
 	port.closeWhenEmpty = true
 	port.bufferCond.Broadcast()
 	port.Conn = nil
@@ -216,9 +248,14 @@ func (port *ConnectedPort) close() {
 	if conn == nil {
 		return
 	}
-	// Close the local socket immediately so SOCKS / ssh-proxy readers observe
-	// EOF when a relay drops. Waiting only on bufferRunner used to hang forever
-	// when Conn was cleared first (or when no SendLocal had started the runner).
+	if started {
+		// Bound any in-flight write if the local peer stops reading while draining.
+		_ = conn.SetWriteDeadline(time.Now().Add(port.drainTimeout()))
+		return
+	}
+	// Close the local socket immediately when no bufferRunner was started so
+	// SOCKS / ssh-proxy readers observe EOF on relay drop without hanging.
+	// When bufferRunner is running, it drains localBuffer first and closes conn.
 	_ = conn.Close()
 }
 
@@ -237,15 +274,23 @@ func (port *ConnectedPort) SendLocal(data []byte) (err error) {
 		return io.EOF
 	}
 
-	port.bufferOnce.Do(func() { go port.bufferRunner() })
-
 	port.bufferLock.Lock()
-	if port.remoteErr != nil {
+	if port.closeWhenEmpty || port.remoteErr != nil {
 		err = port.remoteErr
+		if err == nil {
+			err = io.EOF
+		}
 	} else if port.Conn == nil {
 		err = fmt.Errorf("connection not yet open")
 	} else {
 		port.localBuffer.Write(data)
+		if !port.bufferRunning {
+			port.bufferRunning = true
+			done := make(chan struct{})
+			port.bufferDone = done
+			conn := port.Conn
+			go port.bufferRunner(conn, done)
+		}
 		port.bufferCond.Signal()
 	}
 	port.bufferLock.Unlock()
@@ -269,15 +314,22 @@ func (port *ConnectedPort) Copy() {
 			done <- struct{}{}
 			return
 		}
+		conn := port.Conn
 		port.isCopying = true
 		go func() {
-			io.Copy(&remoteWriter{port}, port.Conn)
+			io.Copy(&remoteWriter{port}, conn)
 			port.Close()
 			done <- struct{}{}
 		}()
 	})
 	<-done
 	port.Shutdown()
+	port.bufferLock.Lock()
+	bufferDone := port.bufferDone
+	port.bufferLock.Unlock()
+	if bufferDone != nil {
+		<-bufferDone
+	}
 }
 
 // ClientLocalAddr returns the local address of the connected client

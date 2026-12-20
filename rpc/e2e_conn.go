@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -49,6 +50,38 @@ func (conn *E2EConn) Close() (err error) {
 		if conn.e2eServer != nil {
 			conn.e2eServer.Close()
 		}
+	})
+	return
+}
+
+// CloseGraceful closes the internal pipe first so the E2E tunnel can flush
+// remaining decrypted bytes to remoteConn, waiting up to timeout before
+// forcing the underlying server closed.
+func (conn *E2EConn) CloseGraceful(timeout time.Duration) (err error) {
+	conn.cd.Do(func() {
+		if conn.e2eServer != nil {
+			atomic.StoreUint32(&conn.e2eServer.draining, 1)
+			if conn.e2eServer.remoteConn != nil && timeout > 0 {
+				_ = conn.e2eServer.remoteConn.SetWriteDeadline(time.Now().Add(timeout))
+			}
+		}
+		if conn.Conn != nil {
+			_ = conn.Conn.Close()
+		}
+		if conn.e2eServer == nil {
+			return
+		}
+		if conn.e2eServer.doneCh != nil && timeout > 0 {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			select {
+			case <-conn.e2eServer.doneCh:
+			case <-timer.C:
+				conn.e2eServer.Close()
+			}
+			return
+		}
+		conn.e2eServer.Close()
 	})
 	return
 }
