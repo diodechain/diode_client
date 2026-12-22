@@ -237,3 +237,16 @@ func TestSocksServerEphemeralBindUsesNonDefaultPort(t *testing.T) {
 		t.Fatalf("ephemeral bind must not use default socksd port 1080")
 	}
 }
+
+func TestDialFallbackHostRejectsLoopback(t *testing.T) {
+	for _, target := range []string{"127.0.0.1:80", "localhost:80"} {
+		conn, err := dialFallbackHost(target)
+		if conn != nil {
+			conn.Close()
+			t.Fatalf("dialFallbackHost(%q) unexpectedly connected", target)
+		}
+		if !errors.Is(err, errFallbackLoopback) {
+			t.Fatalf("dialFallbackHost(%q) error = %v, want errFallbackLoopback", target, err)
+		}
+	}
+}

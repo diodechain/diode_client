@@ -117,7 +117,7 @@ func (port *ConnectedPort) bufferRunner(conn net.Conn, done chan struct{}) {
 				}
 				port.bufferLock.Unlock()
 				// Trailing SendLocal may still arrive after Close(); grace once.
-				time.Sleep(100 * time.Millisecond)
+				time.Sleep(10 * time.Millisecond)
 				port.bufferLock.Lock()
 				continue
 			}
@@ -317,7 +317,8 @@ func (port *ConnectedPort) Copy() {
 		conn := port.Conn
 		port.isCopying = true
 		go func() {
-			io.Copy(&remoteWriter{port}, conn)
+			buf := make([]byte, localBufferChunk)
+			_, _ = io.CopyBuffer(&remoteWriter{port}, conn, buf)
 			port.Close()
 			done <- struct{}{}
 		}()

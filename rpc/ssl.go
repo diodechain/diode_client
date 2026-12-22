@@ -248,7 +248,7 @@ func (s *SSL) readMessage() (msg edge.Message, err error) {
 	// read length of response
 	var n int
 	lenByt := make([]byte, 2)
-	_, err = s.reader.Read(lenByt)
+	_, err = io.ReadFull(s.reader, lenByt)
 	if err != nil {
 		return
 	}
@@ -271,10 +271,10 @@ func (s *SSL) readMessage() (msg edge.Message, err error) {
 }
 
 func (s *SSL) sendMessage(buf []byte) error {
-	// write message length
-	message := make([]byte, 2)
-	binary.BigEndian.PutUint16(message, uint16(len(buf)))
-	message = append(message, buf...)
+	// write message length + payload in one allocation
+	message := make([]byte, 2+len(buf))
+	binary.BigEndian.PutUint16(message[0:2], uint16(len(buf)))
+	copy(message[2:], buf)
 	n, err := s.write(message)
 	if err != nil {
 		return err

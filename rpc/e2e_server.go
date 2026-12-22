@@ -114,11 +114,13 @@ func (e2eServer *E2EServer) copyConnections(sslConn, remoteConn net.Conn) {
 	downloadDone := make(chan struct{})
 	uploadDone := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(remoteConn, sslConn)
+		buf := make([]byte, localBufferChunk)
+		_, _ = io.CopyBuffer(remoteConn, sslConn, buf)
 		close(downloadDone)
 	}()
 	go func() {
-		_, _ = io.Copy(sslConn, remoteConn)
+		buf := make([]byte, localBufferChunk)
+		_, _ = io.CopyBuffer(sslConn, remoteConn, buf)
 		close(uploadDone)
 	}()
 	select {

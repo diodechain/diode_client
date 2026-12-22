@@ -46,11 +46,13 @@ func (tun *Tunnel) Copy() bool {
 	c := sync.NewCond(m)
 	m.Lock()
 	go func() {
-		io.Copy(tun.conna, tun.connb)
+		buf := make([]byte, localBufferChunk)
+		_, _ = io.CopyBuffer(tun.conna, tun.connb, buf)
 		c.Broadcast()
 	}()
 	go func() {
-		io.Copy(tun.connb, tun.conna)
+		buf := make([]byte, localBufferChunk)
+		_, _ = io.CopyBuffer(tun.connb, tun.conna, buf)
 		c.Broadcast()
 	}()
 	c.Wait()
