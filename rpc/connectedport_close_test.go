@@ -462,3 +462,67 @@ func TestE2EServerCopyConnectionsWaitsForDownloadWhenDraining(t *testing.T) {
 		t.Fatal("copyConnections did not return after download EOF")
 	}
 }
+
+func TestSendRemoteChunking(t *testing.T) {
+	prev := config.AppConfig
+	defer func() { config.AppConfig = prev }()
+
+	cfg := &config.Config{Debug: true}
+	logger, err := config.NewLogger(cfg)
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+	cfg.Logger = &logger
+	config.AppConfig = cfg
+
+	pool := NewPool()
+	client := NewClient("127.0.0.1:1", nil, cfg, pool)
+	defer client.Close()
+
+	var mu sync.Mutex
+	var frameSizes []int
+	client.cm.SendCallPtr = func(c *Call) error {
+		mu.Lock()
+		frameSizes = append(frameSizes, c.data.Len())
+		mu.Unlock()
+		c.response <- true
+		return nil
+	}
+
+	port := NewConnectedPort(1, "ref-chunk", util.Address{7}, client, 80)
+
+	cases := []struct {
+		name      string
+		size      int
+		wantCalls int
+	}{
+		{name: "exact_packet_limit", size: packetLimit, wantCalls: 1},
+		{name: "one_chunk_plus_tail", size: 65536, wantCalls: 2},
+		{name: "multi_chunk", size: 140000, wantCalls: 3},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			frameSizes = nil
+			mu.Unlock()
+
+			if err := port.SendRemote(make([]byte, tc.size)); err != nil {
+				t.Fatalf("SendRemote(%d): %v", tc.size, err)
+			}
+
+			mu.Lock()
+			got := append([]int(nil), frameSizes...)
+			mu.Unlock()
+
+			if len(got) != tc.wantCalls {
+				t.Fatalf("SendRemote(%d) sent %d calls, want %d (sizes=%v)", tc.size, len(got), tc.wantCalls, got)
+			}
+			for i, n := range got {
+				if n == 0 || n > packetLimit+1024 {
+					t.Fatalf("chunk %d encoded size = %d out of expected bounds", i, n)
+				}
+			}
+		})
+	}
+}

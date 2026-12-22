@@ -5,6 +5,7 @@
 package rpc
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -181,7 +182,7 @@ func handShake4(conn net.Conn, buf []byte) (url string, err error) {
 		return
 	}
 
-	url = fmt.Sprintf("%s:%d", host, port)
+	url = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(int(port)))
 	return
 }
 
@@ -307,7 +308,7 @@ func handShake5(conn net.Conn, buf []byte) (url string, err error) {
 
 	host := string(buf[idDm0 : idDm0+buf[idDmLen]])
 	port := binary.BigEndian.Uint16(buf[idDm0+buf[idDmLen] : idDm0+buf[idDmLen]+2])
-	url = fmt.Sprintf("%s:%d", host, port)
+	url = net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(int(port)))
 	return
 }
 
@@ -698,10 +699,25 @@ func (socksServer *Server) pipeFallback(conn net.Conn, ver int, host string) {
 			socksServer.logger.Error("panic pipeFallback %s: %v\n%s", conn.RemoteAddr().String(), err, buf)
 		}
 	}()
-	remoteConn, err := net.Dial("tcp", host)
+	dialCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if socksServer.closeCh != nil {
+		go func() {
+			select {
+			case <-socksServer.closeCh:
+				cancel()
+			case <-dialCtx.Done():
+			}
+		}()
+	}
+	remoteConn, err := dialFallbackHost(dialCtx, host)
 	if err != nil {
-		socksServer.logger.Error("Failed to connect host: %v", host)
-		writeSocksError(conn, ver, socksRepNetworkUnreachable)
+		socksServer.logger.Error("Failed to connect host %v: %v", host, err)
+		if errors.Is(err, errFallbackDisallowed) {
+			writeSocksError(conn, ver, socksRepRefused)
+		} else {
+			writeSocksError(conn, ver, socksRepNetworkUnreachable)
+		}
 		return
 	}
 	defer remoteConn.Close()
@@ -710,6 +726,74 @@ func (socksServer *Server) pipeFallback(conn net.Conn, ver int, host string) {
 	writeSocksReturn(conn, ver, remoteConn.LocalAddr(), port)
 	tunnel := NewTunnel(conn, remoteConn)
 	tunnel.Copy()
+}
+
+var errFallbackDisallowed = errors.New("proxy to disallowed address is not allowed")
+
+const maxFallbackDialCandidates = 8
+
+func isDisallowedFallbackIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 0 {
+		return true
+	}
+	return false
+}
+
+func dialFallbackHost(parentCtx context.Context, h string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(h)
+	if err != nil {
+		return nil, err
+	}
+	if host == "" || port == "" {
+		return nil, fmt.Errorf("invalid fallback host %q", h)
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 20*time.Second)
+	defer cancel()
+
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, 10*time.Second)
+	ipAddrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	lookupCancel()
+	if err != nil {
+		return nil, err
+	}
+	if len(ipAddrs) == 0 {
+		return nil, fmt.Errorf("host not found")
+	}
+
+	var v4, v6 []net.IP
+	for _, ia := range ipAddrs {
+		if isDisallowedFallbackIP(ia.IP) {
+			return nil, errFallbackDisallowed
+		}
+		if ip4 := ia.IP.To4(); ip4 != nil {
+			v4 = append(v4, ip4)
+		} else {
+			v6 = append(v6, ia.IP)
+		}
+	}
+
+	ordered := append(v4, v6...)
+	if len(ordered) > maxFallbackDialCandidates {
+		ordered = ordered[:maxFallbackDialCandidates]
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, ip := range ordered {
+		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func (socksServer *Server) pipeSocksThenClose(conn net.Conn, ver int, deviceID string, port int, mode string) {
@@ -725,30 +809,6 @@ func (socksServer *Server) pipeSocksThenClose(conn net.Conn, ver int, deviceID s
 
 	socksServer.logger.Error("Failed to connectDevice(%v): %v", deviceID, err.Error())
 	writeSocksError(conn, ver, socksRepNetworkUnreachable)
-}
-
-func lookupFallbackHost(h string) (string, error) {
-	var host, port string
-	sh := strings.Split(h, ":")
-	if len(sh) > 1 {
-		host = sh[0]
-		port = sh[1]
-	} else {
-		host = h
-	}
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return "", err
-	}
-	if len(ips) == 0 {
-		return "", fmt.Errorf("host not found")
-	}
-	for _, ip := range ips {
-		if ip.IsLoopback() {
-			return "", fmt.Errorf("proxy to loopback is not allowed")
-		}
-	}
-	return net.JoinHostPort(ips[0].String(), port), err
 }
 
 func parseHost(host string) (isWS bool, mode string, deviceID string, port int, err error) {
@@ -834,13 +894,7 @@ func (socksServer *Server) handleSocksConnection(conn net.Conn) {
 	}
 	if !isDiodeHost(host) {
 		if socksServer.Config.Fallback == "localhost" {
-			fallbackHost, err := lookupFallbackHost(host)
-			if err != nil {
-				socksServer.logger.Error("Target not a valid fallback ip %v %v", host, err)
-				writeSocksError(conn, ver, socksRepRefused)
-				return
-			}
-			socksServer.pipeFallback(conn, ver, fallbackHost)
+			socksServer.pipeFallback(conn, ver, host)
 		} else {
 			socksServer.logger.Error("Target not a diode host %v", host)
 			writeSocksError(conn, ver, socksRepRefused)

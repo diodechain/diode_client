@@ -130,6 +130,8 @@ func (e2eServer *E2EServer) copyConnections(sslConn, remoteConn net.Conn) {
 	}
 	_ = sslConn.Close()
 	_ = remoteConn.Close()
+	<-downloadDone
+	<-uploadDone
 }
 
 // InternalServerConnect create tunnels to bridge openssl server connection to diode network
