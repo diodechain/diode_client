@@ -12,6 +12,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"os"
@@ -253,7 +254,7 @@ func (s *SSL) readMessage() (msg edge.Message, err error) {
 		return
 	}
 	lenr := binary.BigEndian.Uint16(lenByt)
-	if lenr <= 0 {
+	if lenr == 0 {
 		return msg, fmt.Errorf("read 0 byte from connection")
 	}
 	// read response
@@ -271,6 +272,9 @@ func (s *SSL) readMessage() (msg edge.Message, err error) {
 }
 
 func (s *SSL) sendMessage(buf []byte) error {
+	if len(buf) == 0 || len(buf) > math.MaxUint16 {
+		return fmt.Errorf("invalid message length: %d", len(buf))
+	}
 	// write message length + payload in one allocation
 	message := make([]byte, 2+len(buf))
 	binary.BigEndian.PutUint16(message[0:2], uint16(len(buf)))

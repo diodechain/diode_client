@@ -114,13 +114,11 @@ func (e2eServer *E2EServer) copyConnections(sslConn, remoteConn net.Conn) {
 	downloadDone := make(chan struct{})
 	uploadDone := make(chan struct{})
 	go func() {
-		buf := make([]byte, localBufferChunk)
-		_, _ = io.CopyBuffer(remoteConn, sslConn, buf)
+		_, _ = io.Copy(remoteConn, sslConn)
 		close(downloadDone)
 	}()
 	go func() {
-		buf := make([]byte, localBufferChunk)
-		_, _ = io.CopyBuffer(sslConn, remoteConn, buf)
+		_, _ = io.Copy(sslConn, remoteConn)
 		close(uploadDone)
 	}()
 	select {
@@ -132,6 +130,8 @@ func (e2eServer *E2EServer) copyConnections(sslConn, remoteConn net.Conn) {
 	}
 	_ = sslConn.Close()
 	_ = remoteConn.Close()
+	<-downloadDone
+	<-uploadDone
 }
 
 // InternalServerConnect create tunnels to bridge openssl server connection to diode network

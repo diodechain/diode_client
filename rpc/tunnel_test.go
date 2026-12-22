@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 )
 
 func TestTunnelCopy(t *testing.T) {
@@ -72,5 +73,28 @@ func TestTunnelCopy(t *testing.T) {
 	err := <-errCh
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTunnelCopyImmediateClose(t *testing.T) {
+	fa, fb := net.Pipe()
+	fc, fd := net.Pipe()
+	defer fd.Close()
+
+	tunnel := NewTunnel(fb, fc)
+	_ = fa.Close()
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- tunnel.Copy()
+	}()
+
+	select {
+	case closed := <-done:
+		if !closed {
+			t.Fatal("expected tunnel to report closed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Tunnel.Copy deadlocked on immediate EOF")
 	}
 }

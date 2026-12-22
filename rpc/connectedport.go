@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	localBufferChunk         = 64 * 1024
+	localBufferChunk         = packetLimit
 	defaultDrainWriteTimeout = 30 * time.Second
 )
 
@@ -176,30 +176,32 @@ func (port *ConnectedPort) GetDeviceKey() (key string) {
 
 // SendRemote sends the data north-bound into the diode network
 func (port *ConnectedPort) SendRemote(data []byte) (err error) {
-	if len(data) >= packetLimit {
-		err = port.SendRemote(data[:packetLimit])
+	for len(data) > 0 {
+		chunk := data
+		if len(chunk) > packetLimit {
+			chunk = data[:packetLimit]
+		}
+		data = data[len(chunk):]
+
+		port.srv.Call(func() {
+			if port.remoteErr != nil {
+				err = port.remoteErr
+				return
+			}
+
+			var call *Call
+			call, err = port.client.CastContext(port, "portsend", port.Ref, chunk)
+			if err == nil {
+				go func() {
+					port.client.waitResponse(call)
+				}()
+			}
+		})
 		if err != nil {
-			return
+			return err
 		}
-		err = port.SendRemote(data[packetLimit:])
-		return
 	}
-
-	port.srv.Call(func() {
-		if port.remoteErr != nil {
-			err = port.remoteErr
-			return
-		}
-
-		var call *Call
-		call, err = port.client.CastContext(port, "portsend", port.Ref, data)
-		if err == nil {
-			go func() {
-				port.client.waitResponse(call)
-			}()
-		}
-	})
-	return
+	return nil
 }
 
 // Shutdown the connection of port
@@ -317,8 +319,8 @@ func (port *ConnectedPort) Copy() {
 		conn := port.Conn
 		port.isCopying = true
 		go func() {
-			buf := make([]byte, localBufferChunk)
-			_, _ = io.CopyBuffer(&remoteWriter{port}, conn, buf)
+			buf := make([]byte, packetLimit)
+			_, _ = io.CopyBuffer(&remoteWriter{port}, struct{ io.Reader }{conn}, buf)
 			port.Close()
 			done <- struct{}{}
 		}()

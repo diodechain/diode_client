@@ -42,21 +42,18 @@ func (tun *Tunnel) Copy() bool {
 		return true
 	}
 
-	m := &sync.Mutex{}
-	c := sync.NewCond(m)
-	m.Lock()
+	done := make(chan struct{}, 2)
 	go func() {
-		buf := make([]byte, localBufferChunk)
-		_, _ = io.CopyBuffer(tun.conna, tun.connb, buf)
-		c.Broadcast()
+		_, _ = io.Copy(tun.conna, tun.connb)
+		done <- struct{}{}
 	}()
 	go func() {
-		buf := make([]byte, localBufferChunk)
-		_, _ = io.CopyBuffer(tun.connb, tun.conna, buf)
-		c.Broadcast()
+		_, _ = io.Copy(tun.connb, tun.conna)
+		done <- struct{}{}
 	}()
-	c.Wait()
+	<-done
 	tun.Close()
+	<-done
 	return isClosed(tun.closeCh)
 }
 

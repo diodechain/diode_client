@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -238,15 +239,48 @@ func TestSocksServerEphemeralBindUsesNonDefaultPort(t *testing.T) {
 	}
 }
 
-func TestDialFallbackHostRejectsLoopback(t *testing.T) {
-	for _, target := range []string{"127.0.0.1:80", "localhost:80"} {
-		conn, err := dialFallbackHost(target)
+func TestDialFallbackHostRejectsDisallowed(t *testing.T) {
+	disallowed := []string{
+		"127.0.0.1:80",
+		"localhost:80",
+		"[::1]:80",
+		"0.0.0.0:80",
+		"[::]:80",
+		"[::ffff:127.0.0.1]:80",
+		"0.1.2.3:80",
+		"169.254.169.254:80",
+		"[fe80::1]:80",
+	}
+	for _, target := range disallowed {
+		conn, err := dialFallbackHost(context.Background(), target)
 		if conn != nil {
 			conn.Close()
 			t.Fatalf("dialFallbackHost(%q) unexpectedly connected", target)
 		}
-		if !errors.Is(err, errFallbackLoopback) {
-			t.Fatalf("dialFallbackHost(%q) error = %v, want errFallbackLoopback", target, err)
+		if !errors.Is(err, errFallbackDisallowed) {
+			t.Fatalf("dialFallbackHost(%q) error = %v, want errFallbackDisallowed", target, err)
+		}
+	}
+
+	if conn, err := dialFallbackHost(context.Background(), "example.com"); err == nil {
+		conn.Close()
+		t.Fatal("dialFallbackHost portless host unexpectedly succeeded")
+	}
+}
+
+func TestIsDisallowedFallbackIP(t *testing.T) {
+	t.Parallel()
+	if !isDisallowedFallbackIP(nil) {
+		t.Fatal("expected nil IP to be disallowed")
+	}
+	for _, s := range []string{"127.0.0.1", "::1", "0.0.0.0", "0.1.2.3", "::", "169.254.169.254", "fe80::1", "224.0.0.1", "ff02::1"} {
+		if !isDisallowedFallbackIP(net.ParseIP(s)) {
+			t.Fatalf("expected %s to be disallowed", s)
+		}
+	}
+	for _, s := range []string{"93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946", "10.0.0.1", "192.168.1.1"} {
+		if isDisallowedFallbackIP(net.ParseIP(s)) {
+			t.Fatalf("expected %s to be allowed", s)
 		}
 	}
 }

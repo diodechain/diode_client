@@ -1,9 +1,12 @@
 package rpc
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/asn1"
+	"encoding/binary"
 	"encoding/pem"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -153,4 +156,48 @@ func clientPubkeyFromPEM(t *testing.T, pemBytes []byte) []byte {
 		t.Fatal("invalid public key")
 	}
 	return pub
+}
+
+type oneByteReader struct {
+	data []byte
+	pos  int
+}
+
+func (r *oneByteReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.data) {
+		return 0, io.EOF
+	}
+	p[0] = r.data[r.pos]
+	r.pos++
+	return 1, nil
+}
+
+func TestSSLReadWriteMessage(t *testing.T) {
+	t.Parallel()
+
+	payload := []byte("hello-diode-frame")
+	frame := make([]byte, 2+len(payload))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(payload)))
+	copy(frame[2:], payload)
+
+	s := &SSL{reader: bufio.NewReader(&oneByteReader{data: frame})}
+	msg, err := s.readMessage()
+	if err != nil {
+		t.Fatalf("readMessage split read failed: %v", err)
+	}
+	if !bytes.Equal(msg.Buffer, payload) {
+		t.Fatalf("got payload %q, want %q", msg.Buffer, payload)
+	}
+
+	sZero := &SSL{reader: bufio.NewReader(&oneByteReader{data: []byte{0, 0}})}
+	if _, err := sZero.readMessage(); err == nil {
+		t.Fatal("expected error for 0-length frame")
+	}
+
+	if err := (&SSL{}).sendMessage(nil); err == nil {
+		t.Fatal("expected error for empty sendMessage payload")
+	}
+	if err := (&SSL{}).sendMessage(make([]byte, 65536)); err == nil {
+		t.Fatal("expected error for oversized sendMessage payload")
+	}
 }
