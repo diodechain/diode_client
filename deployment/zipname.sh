@@ -8,7 +8,7 @@ uname_os() {
   echo "${os}"
 }
 uname_arch() {
-  arch=$(uname -m)
+  arch="${GOARCH:-$(uname -m)}"
   case $arch in
     x86_64) arch="amd64" ;;
     x86) arch="386" ;;
@@ -19,7 +19,7 @@ uname_arch() {
     armv6*) arch="arm" ;;
     armv7*) arch="arm" ;;
   esac
-  echo ${arch}
+  echo "${arch}"
 }
 
 OS=$(uname_os)
