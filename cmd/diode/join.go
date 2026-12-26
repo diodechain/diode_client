@@ -2687,7 +2687,8 @@ func joinHandler() (err error) {
 	// In key-only mode, print standard header before anything else
 	if contractless && wantWireGuard {
 		cfg.PrintLabel("Client address", cfg.ClientAddr.HexString())
-		cfg.PrintLabel("Fleet address", cfg.FleetAddr.HexString())
+		ticketFleet := cfg.TicketFleetAddr()
+		cfg.PrintLabel("Fleet address", ticketFleet.HexString())
 	}
 
 	// If we have a valid contract address, initialize the Oasis SDK client.

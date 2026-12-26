@@ -405,7 +405,8 @@ func (dio *Diode) Start() error {
 		return err
 	}
 	cfg.PrintLabel("Client address", cfg.ClientAddr.HexString())
-	cfg.PrintLabel("Fleet address", cfg.FleetAddr.HexString())
+	ticketFleet := cfg.TicketFleetAddr()
+	cfg.PrintLabel("Fleet address", ticketFleet.HexString())
 	cfg.PrintLabel("Chain ID", fmt.Sprintf("%d", cfg.TicketChainID()))
 	dio.clientManager.Start()
 
