@@ -93,79 +93,109 @@ func TestTicketChainHeadRejectsUnsupportedChain(t *testing.T) {
 	}
 }
 
-func TestTicketChainHeadReadsLegacyMoonbeamAsBase(t *testing.T) {
-	const timestamp = uint64(1_785_888_000)
-	client := cachedBaseHeadClient(timestamp)
+func TestTicketChainHeadReturnsFrozenMoonbeamHead(t *testing.T) {
+	// Deliberately use an empty Client with no cached Base head to verify
+	// Moonbeam head lookup requires zero Base RPC calls.
+	client := &Client{}
 
 	got, err := client.ticketChainHead(config.MoonbeamChainID)
 	if err != nil {
 		t.Fatalf("ticketChainHead(%d) returned error: %v", config.MoonbeamChainID, err)
 	}
-	if got.Number != client.baseHead.Number || got.Timestamp != timestamp {
-		t.Fatalf("legacy Moonbeam head = %+v, want Base head number %d timestamp %d", got, client.baseHead.Number, timestamp)
+	if got.Number != moonbeamFinalBlockNumber || got.Timestamp != moonbeamFinalBlockTimestamp {
+		t.Fatalf("legacy Moonbeam head = %+v, want block %d timestamp %d", got, moonbeamFinalBlockNumber, moonbeamFinalBlockTimestamp)
 	}
-	got.Hash[0] ^= 0xff
-	if got.Hash[0] == client.baseHead.Hash[0] {
-		t.Fatal("cached block hash was not copied")
+	if epoch := edge.TicketEpochFromTimestamp(got.Timestamp); epoch != 689 {
+		t.Fatalf("legacy Moonbeam frozen epoch = %d, want 689", epoch)
 	}
 }
 
 func TestIsRecentTicketAcceptsLegacyMoonbeamChain(t *testing.T) {
-	const peakTS = uint64(1_785_888_000)
+	const basePeakTS = uint64(1_798_321_000) // Base epoch 693 (ahead of frozen Moonbeam epoch 689)
 	var serverID edge.Address
 	serverID[0] = 3
-	localAddr, err := edge.CreateTicketLocalAddress([]edge.Address{serverID}, peakTS)
+	localAddr, err := edge.CreateTicketLocalAddress([]edge.Address{serverID}, moonbeamFinalBlockTimestamp)
 	if err != nil {
 		t.Fatalf("CreateTicketLocalAddress() returned error: %v", err)
 	}
-	client := cachedBaseHeadClient(peakTS)
+	client := cachedBaseHeadClient(basePeakTS)
 
 	recent := &edge.DeviceTicket{
 		Version:   2,
 		ChainID:   config.MoonbeamChainID,
-		Epoch:     edge.TicketEpochFromTimestamp(peakTS),
+		Epoch:     edge.TicketEpochFromTimestamp(moonbeamFinalBlockTimestamp),
 		ServerID:  serverID,
 		LocalAddr: localAddr,
 	}
 	if !client.isRecentTicket(recent) {
-		t.Fatal("legacy Moonbeam ticket should stay recent against the Base head")
+		t.Fatal("frozen Moonbeam epoch-689 ticket should stay recent even when Base is at a newer epoch")
 	}
 
 	epochOnly := &edge.DeviceTicket{
 		Version: 2,
 		ChainID: config.MoonbeamChainID,
-		Epoch:   edge.TicketEpochFromTimestamp(peakTS),
+		Epoch:   689,
 	}
 	if !client.isRecentTicket(epochOnly) {
-		t.Fatal("legacy Moonbeam ticket without metadata should stay recent in the current epoch")
+		t.Fatal("legacy Moonbeam epoch-689 ticket without metadata should stay recent")
 	}
 
-	baseTicket := *recent
-	baseTicket.ChainID = config.BaseChainID
-	if !client.isRecentTicket(&baseTicket) {
+	baseRecentLocalAddr, err := edge.CreateTicketLocalAddress([]edge.Address{serverID}, basePeakTS)
+	if err != nil {
+		t.Fatalf("CreateTicketLocalAddress() returned error: %v", err)
+	}
+	baseTicket := &edge.DeviceTicket{
+		Version:   2,
+		ChainID:   config.BaseChainID,
+		Epoch:     edge.TicketEpochFromTimestamp(basePeakTS),
+		ServerID:  serverID,
+		LocalAddr: baseRecentLocalAddr,
+	}
+	if !client.isRecentTicket(baseTicket) {
 		t.Fatal("Base ticket should stay recent against the Base head")
+	}
+
+	staleBase := &edge.DeviceTicket{
+		Version:   2,
+		ChainID:   config.BaseChainID,
+		Epoch:     689,
+		ServerID:  serverID,
+		LocalAddr: localAddr,
+	}
+	if client.isRecentTicket(staleBase) {
+		t.Fatal("stale Base epoch-689 ticket should be outdated when Base is at epoch 693")
 	}
 }
 
 func TestIsRecentTicketRejectsStaleLegacyMoonbeamChain(t *testing.T) {
-	const peakTS = uint64(1_785_888_000)
+	const basePeakTS = uint64(1_798_321_000)
 	var serverID edge.Address
 	serverID[0] = 4
-	oldTS := peakTS - edge.MaxTicketTimestampLag - 1
+	oldTS := moonbeamFinalBlockTimestamp - edge.MaxTicketTimestampLag - 1
 	localAddr, err := edge.CreateTicketLocalAddress([]edge.Address{serverID}, oldTS)
 	if err != nil {
 		t.Fatalf("CreateTicketLocalAddress() returned error: %v", err)
 	}
-	client := cachedBaseHeadClient(peakTS)
-	stale := &edge.DeviceTicket{
+	client := cachedBaseHeadClient(basePeakTS)
+
+	staleSameEpoch := &edge.DeviceTicket{
 		Version:   2,
 		ChainID:   config.MoonbeamChainID,
-		Epoch:     edge.TicketEpochFromTimestamp(oldTS),
+		Epoch:     689,
 		ServerID:  serverID,
 		LocalAddr: localAddr,
 	}
-	if client.isRecentTicket(stale) {
-		t.Fatal("stale legacy Moonbeam ticket should be outdated")
+	if client.isRecentTicket(staleSameEpoch) {
+		t.Fatal("pre-freeze Moonbeam epoch-689 ticket beyond lag window should be outdated")
+	}
+
+	stalePriorEpoch := &edge.DeviceTicket{
+		Version: 2,
+		ChainID: config.MoonbeamChainID,
+		Epoch:   688,
+	}
+	if client.isRecentTicket(stalePriorEpoch) {
+		t.Fatal("pre-freeze Moonbeam epoch-688 ticket should be outdated")
 	}
 }
 

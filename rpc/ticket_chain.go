@@ -11,7 +11,16 @@ import (
 	"github.com/diodechain/diode_client/edge"
 )
 
-const baseHeadCacheTTL = 15 * time.Second
+const (
+	baseHeadCacheTTL = 15 * time.Second
+
+	// Moonbeam stopped producing blocks at this head (epoch 689), matching diode_node's
+	// Chains.Moonbeam constants. Legacy Moonbeam (1284) tickets are validated against this
+	// frozen head so they stay cacheable without thrashing the device cache against Base's
+	// advancing epoch, while all new tickets are still written on Base (8453).
+	moonbeamFinalBlockNumber    uint64 = 16_796_699
+	moonbeamFinalBlockTimestamp uint64 = 1_786_361_772
+)
 
 // GetBaseBlockPeak returns the latest Base block number reported by the relay.
 func (client *Client) GetBaseBlockPeak() (uint64, error) {
@@ -43,10 +52,16 @@ func (client *Client) ticketChainHead(chainID uint64) (edge.BlockReference, erro
 	switch chainID {
 	case config.DiodeChainID:
 		return client.diodeTicketChainHead()
-	case config.BaseChainID, config.MoonbeamChainID:
-		// Tickets already on the network may still carry retired Moonbeam id 1284.
-		// Read those against the Base head. New tickets are written as Base.
+	case config.BaseChainID:
 		return client.baseTicketChainHead()
+	case config.MoonbeamChainID:
+		// Tickets already on the network may still carry retired Moonbeam id 1284.
+		// Validate those against Moonbeam's frozen head so epoch-689 tickets do not
+		// thrash the device cache as Base advances. New tickets are written as Base.
+		return edge.BlockReference{
+			Number:    moonbeamFinalBlockNumber,
+			Timestamp: moonbeamFinalBlockTimestamp,
+		}, nil
 	default:
 		return edge.BlockReference{}, fmt.Errorf("unsupported ticket chain id: %d", chainID)
 	}
