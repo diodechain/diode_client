@@ -455,11 +455,20 @@ func (client *Client) validateNetwork() error {
 		client.Log().Debug("received blockrange: %d-%d (%d)", first, last, len(blocks))
 	}
 
-	for _, block := range blocks {
+	candidates := blocks
+	for i, block := range blocks {
 		// due to blocks order by block number, break loop here
 		if block.Number() > blockNumMax {
+			candidates = blocks[:i]
 			break
 		}
+	}
+	if err := validateAdjacentBlockHeaders(candidates); err != nil {
+		logBlockrangeDetail(client, blocks)
+		return err
+	}
+
+	for _, block := range candidates {
 		if err := win.AddBlock(block, true); err != nil {
 			logBlockrangeDetail(client, blocks)
 			return err
@@ -478,6 +487,20 @@ func (client *Client) validateNetwork() error {
 		return err
 	}
 	client.storeLastValid()
+	return nil
+}
+
+func validateAdjacentBlockHeaders(blocks []blockquick.BlockHeader) error {
+	for i := 1; i < len(blocks); i++ {
+		prev := blocks[i-1]
+		curr := blocks[i]
+		if curr.Number() != prev.Number()+1 {
+			continue
+		}
+		if curr.Parent() != prev.Hash() {
+			return fmt.Errorf("block header chain mismatch at height %d: hash %s != next parent %s", prev.Number(), prev.Hash().String(), curr.Parent().String())
+		}
+	}
 	return nil
 }
 
@@ -1991,12 +2014,13 @@ func (client *Client) forceResetBlockquickState() {
 }
 
 func (client *Client) isRebuildingBlockquick() bool {
-	return atomic.LoadUint32(&client.rebuildingBlockquick) == 1
+	return atomic.LoadUint32(&client.rebuildingBlockquick) == 1 ||
+		(client.clientMan != nil && atomic.LoadUint32(&client.clientMan.rebuildingBlockquick) == 1)
 }
 
 func (client *Client) startBlockquickRebuild(reason string) {
 	if client.clientMan != nil {
-		client.clientMan.startGlobalBlockquickRebuild(reason)
+		client.clientMan.startGlobalBlockquickRebuild(client, reason)
 		return
 	}
 

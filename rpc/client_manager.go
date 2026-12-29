@@ -51,6 +51,13 @@ type ClientManager struct {
 
 	hostConnectRetries map[string]*hostConnectRetry
 	refillTimer        *time.Timer
+
+	rebuildMu                sync.Mutex
+	lastRebuildReason        string
+	lastRebuildAt            time.Time
+	rebuildCooldown          time.Duration
+	ensureBlockquickWindowFn func(*Client) error
+	rebuildSleepFn           func(time.Duration)
 }
 
 const (
@@ -60,6 +67,10 @@ const (
 	// is treated as a normal disconnect. Shorter sessions get one immediate
 	// retry, then the same host backoff as a failed dial.
 	relaySessionMin = 30 * time.Second
+
+	blockquickRebuildCooldownBase  = 15 * time.Second
+	blockquickRebuildCooldownMax   = 5 * time.Minute
+	blockquickRebuildCooldownReset = 5 * time.Minute
 )
 
 type hostConnectRetry struct {
@@ -873,7 +884,44 @@ func (cm *ClientManager) resetBlockquickState(reason string) {
 	})
 }
 
-func (cm *ClientManager) startGlobalBlockquickRebuild(reason string) {
+func orderRebuildClients(clients []*Client, trigger *Client) []*Client {
+	ordered := make([]*Client, 0, len(clients))
+	var triggered *Client
+	for _, client := range clients {
+		if trigger != nil && client == trigger {
+			triggered = client
+			continue
+		}
+		ordered = append(ordered, client)
+	}
+	if triggered != nil {
+		ordered = append(ordered, triggered)
+	}
+	return ordered
+}
+
+func (cm *ClientManager) nextBlockquickRebuildCooldown(reason string, now time.Time) time.Duration {
+	cm.rebuildMu.Lock()
+	defer cm.rebuildMu.Unlock()
+
+	if reason != "" && reason == cm.lastRebuildReason && now.Sub(cm.lastRebuildAt) < blockquickRebuildCooldownReset {
+		if cm.rebuildCooldown == 0 {
+			cm.rebuildCooldown = blockquickRebuildCooldownBase
+		} else {
+			cm.rebuildCooldown *= 2
+			if cm.rebuildCooldown > blockquickRebuildCooldownMax {
+				cm.rebuildCooldown = blockquickRebuildCooldownMax
+			}
+		}
+	} else {
+		cm.rebuildCooldown = 0
+	}
+	cm.lastRebuildReason = reason
+	cm.lastRebuildAt = now
+	return cm.rebuildCooldown
+}
+
+func (cm *ClientManager) startGlobalBlockquickRebuild(trigger *Client, reason string) {
 	if reason == "" {
 		reason = "blockquick window reset"
 	}
@@ -885,32 +933,50 @@ func (cm *ClientManager) startGlobalBlockquickRebuild(reason string) {
 	go func() {
 		defer atomic.StoreUint32(&cm.rebuildingBlockquick, 0)
 
+		sleepFn := cm.rebuildSleepFn
+		if sleepFn == nil {
+			sleepFn = time.Sleep
+		}
+		ensureFn := cm.ensureBlockquickWindowFn
+		if ensureFn == nil {
+			ensureFn = (*Client).ensureBlockquickWindow
+		}
+
+		if cooldown := cm.nextBlockquickRebuildCooldown(reason, time.Now()); cooldown > 0 {
+			cm.Config.Logger.Info("Delaying global blockquick rebuild by %s (%s)", cooldown, reason)
+			sleepFn(cooldown)
+		}
+
 		backoff := 5 * time.Second
 		for {
 			cm.resetBlockquickState(reason)
 
-			clients := cm.ClientsByLatency()
+			clients := orderRebuildClients(cm.ClientsByLatency(), trigger)
 			if len(clients) == 0 {
 				cm.Config.Logger.Warn("Global blockquick rebuild: no clients available (%s)", reason)
 			}
 
-			success := false
+			var primaryClient *Client
 			for _, client := range clients {
-				if err := client.ensureBlockquickWindow(); err != nil {
+				if err := ensureFn(client); err != nil {
 					client.Log().Error("Global blockquick rebuild failed (%s): %v", reason, err)
+					if primaryClient != nil {
+						primaryClient.storeLastValid()
+					}
 					continue
 				}
 
-				client.Log().Info("Global blockquick rebuild succeeded (%s)", reason)
-				success = true
-				break
+				if primaryClient == nil {
+					primaryClient = client
+				}
 			}
 
-			if success {
+			if primaryClient != nil {
+				primaryClient.Log().Info("Global blockquick rebuild succeeded (%s)", reason)
 				return
 			}
 
-			time.Sleep(backoff)
+			sleepFn(backoff)
 			if backoff < time.Minute {
 				backoff *= 2
 			}
