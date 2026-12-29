@@ -391,6 +391,10 @@ func (client *Client) isRecentTicket(tck *edge.DeviceTicket) bool {
 // ValidateNetwork validate blockchain network is secure and valid
 // Run blockquick algorithm, more information see: https://eprint.iacr.org/2019/579.pdf
 func (client *Client) validateNetwork() error {
+	return client.validateNetworkWithOptions(true)
+}
+
+func (client *Client) validateNetworkWithOptions(allowResetStored bool) error {
 
 	lvbn, lvbh := restoreLastValid()
 	blockNumMin := lvbn - windowSize + 1
@@ -409,10 +413,14 @@ func (client *Client) validateNetwork() error {
 	// Checking last valid header
 	hash := blockHeaders[windowSize-1].Hash()
 	if hash != lvbh {
-		// the lvbh was different, remove the lvbn
-		client.Log().Debug("Reference block does not match -- resetting stored blockquick window.")
-		if err := resetLastValid(); err != nil {
-			client.Log().Warn("Failed to reset last valid block: %v", err)
+		if allowResetStored {
+			// the lvbh was different, remove the lvbn
+			client.Log().Debug("Reference block does not match -- resetting stored blockquick window.")
+			if err := resetLastValid(); err != nil {
+				client.Log().Warn("Failed to reset last valid block: %v", err)
+			}
+		} else {
+			client.Log().Debug("Reference block does not match during trailing rebuild -- leaving stored blockquick window intact.")
 		}
 		return fmt.Errorf("sent reference block does not match %v: %v != %v", lvbn, lvbh, hash)
 	}
@@ -455,11 +463,20 @@ func (client *Client) validateNetwork() error {
 		client.Log().Debug("received blockrange: %d-%d (%d)", first, last, len(blocks))
 	}
 
-	for _, block := range blocks {
+	candidates := blocks
+	for i, block := range blocks {
 		// due to blocks order by block number, break loop here
 		if block.Number() > blockNumMax {
+			candidates = blocks[:i]
 			break
 		}
+	}
+	if err := validateAdjacentBlockHeaders(blockHeaders[windowSize-1], candidates); err != nil {
+		logBlockrangeDetail(client, blocks)
+		return err
+	}
+
+	for _, block := range candidates {
 		if err := win.AddBlock(block, true); err != nil {
 			logBlockrangeDetail(client, blocks)
 			return err
@@ -477,7 +494,37 @@ func (client *Client) validateNetwork() error {
 	if err = client.callTimeout(func() { client.bq = win }); err != nil {
 		return err
 	}
-	client.storeLastValid()
+	if allowResetStored {
+		client.storeLastValid()
+	}
+	return nil
+}
+
+func validateAdjacentBlockHeaders(anchor blockquick.BlockHeader, blocks []blockquick.BlockHeader) error {
+	anchorNum := anchor.Number()
+	anchorHash := anchor.Hash()
+	for i, curr := range blocks {
+		switch curr.Number() {
+		case anchorNum:
+			if curr.Hash() != anchorHash {
+				return fmt.Errorf("block header chain mismatch at height %d: hash %s != anchor %s", anchorNum, anchorHash.String(), curr.Hash().String())
+			}
+		case anchorNum + 1:
+			if curr.Parent() != anchorHash {
+				return fmt.Errorf("block header chain mismatch at height %d: hash %s != next parent %s", anchorNum, anchorHash.String(), curr.Parent().String())
+			}
+		}
+		if i == 0 {
+			continue
+		}
+		prev := blocks[i-1]
+		if curr.Number() == prev.Number() && curr.Hash() != prev.Hash() {
+			return fmt.Errorf("block header chain mismatch at height %d: duplicate height hash %s != %s", prev.Number(), prev.Hash().String(), curr.Hash().String())
+		}
+		if curr.Number() == prev.Number()+1 && curr.Parent() != prev.Hash() {
+			return fmt.Errorf("block header chain mismatch at height %d: hash %s != next parent %s", prev.Number(), prev.Hash().String(), curr.Parent().String())
+		}
+	}
 	return nil
 }
 
@@ -1991,12 +2038,13 @@ func (client *Client) forceResetBlockquickState() {
 }
 
 func (client *Client) isRebuildingBlockquick() bool {
-	return atomic.LoadUint32(&client.rebuildingBlockquick) == 1
+	return atomic.LoadUint32(&client.rebuildingBlockquick) == 1 ||
+		(client.clientMan != nil && atomic.LoadUint32(&client.clientMan.rebuildingBlockquick) == 1)
 }
 
 func (client *Client) startBlockquickRebuild(reason string) {
 	if client.clientMan != nil {
-		client.clientMan.startGlobalBlockquickRebuild(reason)
+		client.clientMan.startGlobalBlockquickRebuild(client, reason)
 		return
 	}
 
@@ -2066,6 +2114,27 @@ func (client *Client) tryDowngradeBlockquick(err error) bool {
 	}
 
 	return true
+}
+
+// rebuildBlockquickWindow performs a bounded rebuild pass without invoking
+// tryDowngradeBlockquick, preventing infinite loops or wiping healthy sibling
+// windows during a global rebuild.
+func (client *Client) rebuildBlockquickWindow(allowResetStored bool) error {
+	mismatchRetried := false
+	for {
+		err := client.validateNetworkWithOptions(allowResetStored)
+		if err == nil {
+			client.bqFailures = 0
+			return nil
+		}
+
+		if allowResetStored && strings.Contains(err.Error(), "sent reference block does not match") && !mismatchRetried {
+			mismatchRetried = true
+			continue
+		}
+
+		return err
+	}
 }
 
 func (client *Client) ensureBlockquickWindow() error {
